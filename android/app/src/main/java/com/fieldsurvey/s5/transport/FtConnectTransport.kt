@@ -167,6 +167,8 @@ class FtConnectTransport(
     private var monitoringWatchdogJob: Job? = null
     @Volatile private var loggedFirstMonitoringBundle: Boolean = false
     @Volatile private var loggedFirstTrackingBundle: Boolean = false
+    @Volatile private var loggedFirstTrackingSd: Boolean = false
+    @Volatile private var lastLoggedTrackingState: String? = null
     @Volatile private var lastTrackingLogAtMs: Long = 0L
     @Volatile private var isTrackingSessionActive: Boolean = false
     @Volatile private var isTrackingRpcStarted: Boolean = false
@@ -198,6 +200,7 @@ class FtConnectTransport(
     @Volatile private var lastLoggedAutoLockRaw: String? = null
     @Volatile private var lastTargetSwitchAtMs: Long = 0L
     @Volatile private var lastLinkDownAtMs: Long = 0L
+    @Volatile private var lastDisconnectAtMs: Long = 0L
 
     private fun clearCachedTrackingSample() {
         lastTrackingSample = null
@@ -274,6 +277,8 @@ class FtConnectTransport(
             monitoringWatchdogJob = null
             loggedFirstMonitoringBundle = false
             loggedFirstTrackingBundle = false
+            loggedFirstTrackingSd = false
+            lastLoggedTrackingState = null
             lastTrackingLogAtMs = 0L
             isTrackingSessionActive = false
             isTrackingRpcStarted = false
@@ -727,15 +732,22 @@ class FtConnectTransport(
     private fun handleServiceNotification(what: Int, arg1: Int, arg2: Int, data: Bundle?) {
         val nowMs = System.currentTimeMillis()
         val notifErr = data?.getString("error_message")
+        val trkStateNow = if (what == MSG_TRACKING_STATE_CHANGED) data?.getString("tracking_state")?.trim() else null
+        val trkHasSdNow = if (what == MSG_TRACKING_STATE_CHANGED && data != null) readSlantDistanceCompat(data).let { it.isFinite() && it > 0.001 } else false
         val shouldEmitFtLog = when (what) {
             MSG_MONITORING_GET -> (!loggedFirstMonitoringBundle && data != null) || !notifErr.isNullOrEmpty() || arg1 != 0 || arg2 != 0
-            MSG_TRACKING_STATE_CHANGED -> (!loggedFirstTrackingBundle && data != null) || !notifErr.isNullOrEmpty() || arg1 != 0 || arg2 != 0 || (nowMs - lastTrackingLogAtMs >= 3000L)
+            MSG_TRACKING_STATE_CHANGED -> (!loggedFirstTrackingBundle && data != null) ||
+                (!loggedFirstTrackingSd && trkHasSdNow) ||
+                (trkStateNow != null && trkStateNow != lastLoggedTrackingState) ||
+                !notifErr.isNullOrEmpty() || arg1 != 0 || arg2 != 0 || (nowMs - lastTrackingLogAtMs >= 3000L)
             else -> true
         }
         if (shouldEmitFtLog) {
             if (what == MSG_MONITORING_GET && data != null) loggedFirstMonitoringBundle = true
             if (what == MSG_TRACKING_STATE_CHANGED && data != null) {
                 loggedFirstTrackingBundle = true
+                if (trkHasSdNow) loggedFirstTrackingSd = true
+                if (trkStateNow != null) lastLoggedTrackingState = trkStateNow
                 lastTrackingLogAtMs = nowMs
             }
             emitJsonEvent("ft_log") {
@@ -986,6 +998,8 @@ class FtConnectTransport(
                 monitoringWatchdogJob = null
                 loggedFirstMonitoringBundle = false
                 loggedFirstTrackingBundle = false
+                loggedFirstTrackingSd = false
+                lastLoggedTrackingState = null
                 lastTrackingLogAtMs = 0L
                 isTrackingSessionActive = false
                 isTrackingRpcStarted = false
@@ -1166,10 +1180,13 @@ class FtConnectTransport(
             })
         }
 
-        // 3. Wait briefly if we just received LINKDOWN so FTConnect finishes releasing the old RFCOMM socket
-        val sinceLinkDown = if (lastLinkDownAtMs > 0L) System.currentTimeMillis() - lastLinkDownAtMs else Long.MAX_VALUE
-        if (sinceLinkDown in 0L until 1800L) {
-            delay(1800L - sinceLinkDown)
+        // 3. Wait after LINKDOWN or disconnect(10101) so FTConnect finishes releasing the old RFCOMM socket
+        val nowBeforeConn = System.currentTimeMillis()
+        val waitLinkDown = if (lastLinkDownAtMs > 0L) (2500L - (nowBeforeConn - lastLinkDownAtMs)).coerceAtLeast(0L) else 0L
+        val waitDisconnect = if (lastDisconnectAtMs > 0L) (1500L - (nowBeforeConn - lastDisconnectAtMs)).coerceAtLeast(0L) else 0L
+        val waitMs = maxOf(waitLinkDown, waitDisconnect)
+        if (waitMs > 0L) {
+            delay(waitMs)
         }
 
         // 4. Connect Bluetooth TS via FTConnect
@@ -1203,6 +1220,7 @@ class FtConnectTransport(
         }
 
         lastLinkDownAtMs = 0L
+        lastDisconnectAtMs = 0L
         isConnected = true
         settingsLoadedFromService = false
         settingsCommitted = false
@@ -1361,6 +1379,22 @@ class FtConnectTransport(
 
     suspend fun getSettings(): JSONObject = opMutex.withLock {
         ensureConnected()
+        if (settingsLoadedFromService && settingsCommitted) {
+            return@withLock JSONObject().apply {
+                put("ok", true)
+                put("targetType", cachedTargetType)
+                put("activeTargetId", cachedActiveTargetId)
+                put("prismTargetId", cachedPrismTargetId)
+                put("useLaser", cachedUseLaser)
+                put("guideLight", cachedGuideLight)
+                put("targetLockMode", cachedTargetLockMode)
+                if (cachedTargetLockMode == 0 || cachedTargetType == 1) {
+                    put("prismLocked", false)
+                } else {
+                    lastKnownPrismLocked?.let { put("prismLocked", it) }
+                }
+            }
+        }
         pauseMonitoringLocked()
         try {
             runCatching {
@@ -1396,7 +1430,7 @@ class FtConnectTransport(
             requestRawIpc(MSG_MONITORING_STOP, MSG_MONITORING_STOP_RESPONSE, null, 700)
         }
         isMonitoringActive = false
-        kotlinx.coroutines.delay(40)
+        kotlinx.coroutines.delay(60)
     }
 
     private suspend fun resumeMonitoringLocked() {
@@ -1457,6 +1491,8 @@ class FtConnectTransport(
         }
         clearCachedTrackingSample()
         loggedFirstTrackingBundle = false
+        loggedFirstTrackingSd = false
+        lastLoggedTrackingState = null
         lastTrackingLogAtMs = 0L
         fastTrackingUnsupported = false
         fastTrackingMissCount = 0
@@ -1486,8 +1522,12 @@ class FtConnectTransport(
         isTrackingRpcStarted = false
         clearCachedTrackingSample()
         if (hadTrk && isConnected) {
-            runCatching {
-                requestRaw(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 1500)
+            val stopOk = runCatching {
+                requestRaw(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 2500)
+                true
+            }.getOrDefault(false)
+            if (stopOk) {
+                kotlinx.coroutines.delay(180)
             }
         }
         if (isConnected) {
@@ -1619,7 +1659,7 @@ class FtConnectTransport(
         }
         if (ok) {
             settingsCommitted = true
-            kotlinx.coroutines.delay(80)
+            kotlinx.coroutines.delay(150)
         }
     }
 
@@ -1792,7 +1832,7 @@ class FtConnectTransport(
         }
     }
 
-    private suspend fun tryTrackingFallbackShotLocked(
+    private suspend fun runFastFstdAveragedShotLocked(
         myObserveEpoch: Long,
         timeoutMs: Long
     ): IpcResponse? {
@@ -1800,38 +1840,110 @@ class FtConnectTransport(
         val ch = Channel<IpcResponse>(Channel.UNLIMITED)
         trackingChannel = ch
         loggedFirstTrackingBundle = false
+        loggedFirstTrackingSd = false
+        lastLoggedTrackingState = null
         emitJsonEvent("ft_log") {
-            put("message", "IPC OBSERVE 10500無応答 -> 10550(TRACKING)フォールバック測距試行 lockMode=$cachedTargetLockMode targetType=$cachedTargetType")
+            put("message", "IPC FSTD 10550(TRACKING)高速角度平均測距開始 lockMode=$cachedTargetLockMode targetType=$cachedTargetType timeoutMs=$timeoutMs")
         }
         var started = false
         try {
+            isTrackingRpcStarted = true
             val trkRes = runCatching {
                 requestRawIpc(MSG_TRACKING_START, MSG_TRACKING_START_RESPONSE, null, 2200)
             }.getOrNull()
             started = trkRes != null && readTrackingStartResult(trkRes.data)
+            val startErr = trkRes?.data?.getString("error_message")
             emitJsonEvent("ft_log") {
-                put("message", "IPC OBSERVE 10550開始応答 ok=$started ${trkRes?.let { summarizeBundle(it.data) } ?: "timeout"}")
+                put("message", "IPC FSTD 10550開始応答 ok=$started ${trkRes?.let { summarizeBundle(it.data) } ?: "timeout"}")
             }
-            // Wait for 10556 SD even if 10551 returned false, since real log showed 10556 Starting arriving ~1s later
-            val deadline = System.currentTimeMillis() + timeoutMs
-            while (System.currentTimeMillis() < deadline) {
+            if (!started && !startErr.isNullOrEmpty()) {
+                return null
+            }
+
+            val overallDeadline = System.currentTimeMillis() + timeoutMs
+            var firstSdAtMs = 0L
+            var collectDeadline = overallDeadline
+            var lastSdMsg: IpcResponse? = null
+            var sinHa = 0.0
+            var cosHa = 0.0
+            var sinVa = 0.0
+            var cosVa = 0.0
+            var angleCount = 0
+            var sdSum = 0.0
+            var sdCount = 0
+            val maxAngleSamples = 4
+            val avgWindowMs = 350L
+
+            while (System.currentTimeMillis() < collectDeadline) {
                 if (observeEpoch.get() != myObserveEpoch) {
                     return IpcResponse(-1, 0, Bundle().apply { putBoolean("aborted", true) })
                 }
-                val rem = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+                val rem = (collectDeadline - System.currentTimeMillis()).coerceAtLeast(1L)
                 val msg = withTimeoutOrNull(rem) { ch.receive() } ?: break
                 if (observeEpoch.get() != myObserveEpoch || msg.data.getBoolean("aborted", false)) {
                     return msg
                 }
+
                 val sd = readSlantDistanceCompat(msg.data)
-                if (sd.isFinite() && sd > 0.001) {
-                    emitJsonEvent("ft_log") {
-                        put("message", "IPC OBSERVE 10556フォールバック測距成功 keys=${msg.data.keySet().orEmpty().joinToString(",")}")
+                val hasValidSd = sd.isFinite() && sd > 0.001
+                val ha = readDoubleCompat(msg.data, "observe_angle_h")
+                val va = readDoubleCompat(msg.data, "observe_angle_v")
+                val explicitLocked = readTrackingLockState(msg.data)
+                val st = msg.data.getString("tracking_state")?.trim()?.lowercase()
+
+                if (hasValidSd) {
+                    if (firstSdAtMs == 0L) {
+                        firstSdAtMs = System.currentTimeMillis()
+                        collectDeadline = minOf(overallDeadline, firstSdAtMs + avgWindowMs)
                     }
-                    return msg
+                    lastSdMsg = msg
+                    sdSum += sd
+                    sdCount += 1
+                }
+
+                // Accumulate angles only once SD is being produced and lock isn't explicitly lost
+                if (firstSdAtMs > 0L && explicitLocked != false && isValidFtAnglePair(ha, va)) {
+                    sinHa += kotlin.math.sin(ha)
+                    cosHa += kotlin.math.cos(ha)
+                    sinVa += kotlin.math.sin(va)
+                    cosVa += kotlin.math.cos(va)
+                    angleCount += 1
+                    if (angleCount >= maxAngleSamples) {
+                        break
+                    }
+                }
+
+                if (firstSdAtMs == 0L && started && st == "nottracking") {
+                    emitJsonEvent("ft_log") {
+                        put("message", "IPC FSTD 10556 NotTracking検出のため待機終了")
+                    }
+                    break
                 }
             }
-            return null
+
+            val baseMsg = lastSdMsg ?: return null
+            val outBundle = Bundle(baseMsg.data)
+            val meanSd = if (sdCount > 0) sdSum / sdCount else readSlantDistanceCompat(baseMsg.data)
+            val twoPi = kotlin.math.PI * 2.0
+            if (angleCount > 0) {
+                var meanHa = kotlin.math.atan2(sinHa, cosHa)
+                if (meanHa < 0.0) meanHa += twoPi
+                var meanVa = kotlin.math.atan2(sinVa, cosVa)
+                if (meanVa < 0.0) meanVa += twoPi
+                outBundle.putDouble("observe_angle_h", meanHa)
+                outBundle.putDouble("observe_angle_v", meanVa)
+            }
+            if (meanSd.isFinite() && meanSd > 0.001) {
+                outBundle.putDouble("observe_slant_distance", meanSd)
+            }
+            outBundle.putInt("fstd_avg_count", angleCount)
+            emitJsonEvent("ft_log") {
+                put(
+                    "message",
+                    "IPC FSTD 10556高速角度平均成功 avgCount=$angleCount sdCount=$sdCount sd=${String.format("%.4f", meanSd)}"
+                )
+            }
+            return IpcResponse(baseMsg.arg1, baseMsg.arg2, outBundle)
         } finally {
             if (trackingChannel === ch) {
                 trackingChannel = null
@@ -1839,7 +1951,14 @@ class FtConnectTransport(
             ch.close()
             if (isConnected) {
                 withContext(NonCancellable) {
-                    runCatching { requestRawIpc(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 1000) }
+                    val stopOk = runCatching {
+                        requestRawIpc(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 2500)
+                        true
+                    }.getOrDefault(false)
+                    if (stopOk) {
+                        isTrackingRpcStarted = false
+                        kotlinx.coroutines.delay(180)
+                    }
                     if (cachedTargetLockMode != 0) {
                         runCatching {
                             requestRawIpc(MSG_PRISM_WORKINGMODE_FIX, MSG_PRISM_WORKINGMODE_FIX_RESPONSE, null, 1000)
@@ -1858,9 +1977,7 @@ class FtConnectTransport(
         if (!isConnected || observeEpoch.get() != myObserveEpoch) {
             return null to false
         }
-        // Do NOT temporarily arm working_mode=2 (Autolock) when the user is in MANUAL mode,
-        // as it causes uncommanded servo slewing/hunting and false prism-lock indications.
-        val trkFb = tryTrackingFallbackShotLocked(myObserveEpoch, 4500L)
+        val trkFb = runFastFstdAveragedShotLocked(myObserveEpoch, 8000L)
         return trkFb to (trkFb != null)
     }
 
@@ -1880,12 +1997,23 @@ class FtConnectTransport(
                 cachedTargetType != 1 &&
                 isTrackingSessionActive &&
                 !fastTrackingUnsupported
+            val useFstdBurst =
+                withDistance &&
+                fastRequested &&
+                cachedTargetType != 1 &&
+                !isTrackingSessionActive &&
+                !fastTrackingUnsupported
 
-            if (isTrackingSessionActive && (!useTrackingFast || cachedTargetType == 1 || !fastRequested)) {
+            if ((isTrackingSessionActive || isTrackingRpcStarted) && (!useTrackingFast || cachedTargetType == 1 || !fastRequested)) {
                 isTrackingSessionActive = false
-                isTrackingRpcStarted = false
                 clearCachedTrackingSample()
-                runCatching { requestRawIpc(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 1200) }
+                val stopOk = runCatching {
+                    requestRawIpc(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 2500)
+                    true
+                }.getOrDefault(false)
+                if (stopOk) {
+                    isTrackingRpcStarted = false
+                }
                 if (cachedTargetLockMode != 0) {
                     runCatching {
                         requestRawIpc(MSG_PRISM_WORKINGMODE_FIX, MSG_PRISM_WORKINGMODE_FIX_RESPONSE, null, 1200)
@@ -1895,7 +2023,13 @@ class FtConnectTransport(
             }
             val fastMode = isTrackingSessionActive && useTrackingFast
             val attempt1MonitoringOn = observePrefersMonitoringOn
-            if (!fastMode) {
+            if (useFstdBurst) {
+                val wasMonActive = isMonitoringActive
+                pauseMonitoringLocked()
+                if (wasMonActive) {
+                    kotlinx.coroutines.delay(60)
+                }
+            } else if (!fastMode) {
                 emitJsonEvent("ft_log") {
                     put("message", "IPC TX OBSERVE what=$what (withDistance=$withDistance, fast=$fastRequested, targetType=$cachedTargetType, targetId=$cachedActiveTargetId, lockMode=$cachedTargetLockMode, monitoring=$isMonitoringActive, preferMonOn=$attempt1MonitoringOn)")
                 }
@@ -1906,7 +2040,7 @@ class FtConnectTransport(
                     // Pause monitoring briefly so continuous angle polling does not collide with EDM shot
                     pauseMonitoringLocked()
                     if (wasMonActive) {
-                        kotlinx.coroutines.delay(40)
+                        kotlinx.coroutines.delay(80)
                     }
                 }
             }
@@ -1927,6 +2061,7 @@ class FtConnectTransport(
             var retried = false
             var retryMonitoringOn = attempt1MonitoringOn
             var usedTrackingFallback = false
+            var usedFastFstdBurst = false
             loggedObserveMonitoringKeys = false
             isObserving = true
             try {
@@ -1956,6 +2091,45 @@ class FtConnectTransport(
                 if (observeEpoch.get() != myObserveEpoch || fastTrackingSample?.data?.getBoolean("aborted", false) == true) {
                     throw CancellationException("観測を中止しました")
                 }
+                val fstdBurstSample = if (fastTrackingSample == null && useFstdBurst) {
+                    val burst = runFastFstdAveragedShotLocked(myObserveEpoch, 4200L)
+                    if (observeEpoch.get() != myObserveEpoch || burst?.data?.getBoolean("aborted", false) == true) {
+                        throw CancellationException("観測を中止しました")
+                    }
+                    if (burst != null) {
+                        usedFastFstdBurst = true
+                        fastTrackingMissCount = 0
+                    } else {
+                        if (isTrackingRpcStarted && isConnected) {
+                            emitJsonEvent("ft_log") {
+                                put("message", "IPC FSTD 10600未完了のため停止再試行後に10500フォールバック")
+                            }
+                            val stopRetryOk = runCatching {
+                                requestRawIpc(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 1500)
+                                true
+                            }.getOrDefault(false)
+                            if (stopRetryOk) {
+                                isTrackingRpcStarted = false
+                            }
+                            kotlinx.coroutines.delay(220)
+                        }
+                        emitJsonEvent("ft_log") {
+                            put("message", "IPC FSTD 10550/10556 SD未受信 -> OBSERVE(10500)フォールバック実行")
+                        }
+                        if (attempt1MonitoringOn) {
+                            resumeMonitoringLocked()
+                        } else {
+                            val wasMonActive = isMonitoringActive
+                            pauseMonitoringLocked()
+                            if (wasMonActive) {
+                                kotlinx.coroutines.delay(80)
+                            }
+                        }
+                    }
+                    burst
+                } else {
+                    null
+                }
                 if (fastTrackingSample != null) {
                     fastTrackingMissCount = 0
                 } else if (fastMode) {
@@ -1980,7 +2154,7 @@ class FtConnectTransport(
                         throw CancellationException("観測を中止しました")
                     }
                 }
-                var ipcRes = fastTrackingSample ?: try {
+                var ipcRes = fastTrackingSample ?: fstdBurstSample ?: try {
                     awaitObserveShot(what, withDistance, timeoutMs, myObserveEpoch, isRetry = false) ?: run {
                         if (observeEpoch.get() != myObserveEpoch) {
                             throw CancellationException("観測を中止しました")
@@ -2010,14 +2184,7 @@ class FtConnectTransport(
                         awaitObserveShot(what, withDistance, retryTimeoutMs, myObserveEpoch, isRetry = true) ?: run {
                             runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 800) }
                             if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
-                            val (trkFb, usedFb) = tryObserveWithFallbackLocked(what, withDistance, myObserveEpoch)
-                            if (trkFb != null) {
-                                if (usedFb) usedTrackingFallback = true
-                                trkFb
-                            } else {
-                                if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
-                                throw IllegalStateException("FTConnect 観測応答タイムアウト (10500/10556ともSD未受信 · 視準・ターゲット・測距モードを確認してください)")
-                            }
+                            throw IllegalStateException("FTConnect 精密測距(10500)が応答しませんでした (FTConnect・TS本体の状態と視準を確認してください)")
                         }
                     }
                 } catch (_: CancellationException) {
@@ -2043,6 +2210,7 @@ class FtConnectTransport(
                 val needsRetry =
                     !retried &&
                     !usedTrackingFallback &&
+                    !usedFastFstdBurst &&
                     observeEpoch.get() == myObserveEpoch &&
                     ((withDistance && !hasSd && err.isNullOrEmpty()) ||
                         (explicitReject && !hasSd && err.isNullOrEmpty()))
@@ -2068,14 +2236,7 @@ class FtConnectTransport(
                         awaitObserveShot(what, withDistance, retryTimeoutMs, myObserveEpoch, isRetry = true) ?: run {
                             runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 800) }
                             if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
-                            val (trkFb, usedFb) = tryObserveWithFallbackLocked(what, withDistance, myObserveEpoch)
-                            if (trkFb != null) {
-                                if (usedFb) usedTrackingFallback = true
-                                trkFb
-                            } else {
-                                if (observeEpoch.get() != myObserveEpoch) throw CancellationException("観測を中止しました")
-                                throw IllegalStateException("FTConnect 観測応答タイムアウト (10500/10556ともSD未受信 · 視準・ターゲット・測距モードを確認してください)")
-                            }
+                            throw IllegalStateException("FTConnect 精密測距(10500)が応答しませんでした (FTConnect・TS本体の状態と視準を確認してください)")
                         }
                     } catch (_: CancellationException) {
                         throw CancellationException("観測を中止しました")
@@ -2111,7 +2272,7 @@ class FtConnectTransport(
                     throw IllegalStateException("FTConnect 測距値(SD)を取得できませんでした")
                 }
 
-                if (!fastMode && !usedTrackingFallback && retried && retryMonitoringOn != attempt1MonitoringOn && hasSd) {
+                if (!fastMode && !usedTrackingFallback && !usedFastFstdBurst && retried && retryMonitoringOn != attempt1MonitoringOn && hasSd) {
                     observePrefersMonitoringOn = retryMonitoringOn
                     emitJsonEvent("ft_log") {
                         put("message", "IPC OBSERVE 成功モード学習: preferMonOn=$observePrefersMonitoringOn")
@@ -2130,6 +2291,7 @@ class FtConnectTransport(
                     if (anglesValid && isValidFtVa(vaVal)) put("vaRad", vaVal)
                     if (hasSd) put("sd", sdVal)
                     if (obsLocked != null) put("prismLocked", obsLocked)
+                    if (res.containsKey("fstd_avg_count")) put("avgCount", res.getInt("fstd_avg_count"))
                     readBatteryPctCompat(res)?.let { put("batteryPct", it) }
                 }
             } finally {
@@ -3438,6 +3600,8 @@ class FtConnectTransport(
         monitoringWatchdogJob = null
         loggedFirstMonitoringBundle = false
         loggedFirstTrackingBundle = false
+        loggedFirstTrackingSd = false
+        lastLoggedTrackingState = null
         lastTrackingLogAtMs = 0L
         isTrackingSessionActive = false
         isTrackingRpcStarted = false
@@ -3481,9 +3645,10 @@ class FtConnectTransport(
             if (wasConnected) {
                 runCatching { requestRawIpc(MSG_MONITORING_STOP, MSG_MONITORING_STOP_RESPONSE, null, 800) }
                 runCatching { requestRawIpc(MSG_DISCONNECT_TRIMBLE_TS, MSG_DISCONNECT_TRIMBLE_TS_RESPONSE, null, 1200) }
+                lastDisconnectAtMs = System.currentTimeMillis()
             } else if (hadRecentLinkDown) {
                 runCatching { requestRawIpc(MSG_DISCONNECT_TRIMBLE_TS, MSG_DISCONNECT_TRIMBLE_TS_RESPONSE, null, 900) }
-                lastLinkDownAtMs = 0L
+                lastDisconnectAtMs = System.currentTimeMillis()
             }
             runCatching { context.unbindService(serviceConnection) }
         }

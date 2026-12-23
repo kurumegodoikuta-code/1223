@@ -3249,9 +3249,10 @@ export default function App() {
       }
 
       const startEpoch = obsAbortEpochRef.current;
+      let keepPausedForConfirm = false;
       setActiveObsCount((c) => c + 1);
       try {
-        const meas1 = await driver.measureSingle();
+        const meas1 = await driver.measureSingle({holdTrackingRestore: true});
         if (obsAbortEpochRef.current !== startEpoch) {
           return {
             pointName: params.pointName,
@@ -3339,7 +3340,7 @@ export default function App() {
               meas1: {...meas1, lastMeasureError: '観測を中止しました'},
             };
           }
-          meas2 = await driver.measureSingle();
+          meas2 = await driver.measureSingle({holdTrackingRestore: true});
           if (obsAbortEpochRef.current !== startEpoch) {
             return {
               pointName: params.pointName,
@@ -3413,6 +3414,7 @@ export default function App() {
           await driver.changeFace();
         }
 
+        keepPausedForConfirm = true;
         return {
           pointName: params.pointName,
           haRad: meanHaRad,
@@ -3424,6 +3426,9 @@ export default function App() {
           meas2,
         };
       } finally {
+        if (!keepPausedForConfirm) {
+          await driver.restoreTrackingAfterStdRecord();
+        }
         setActiveObsCount((c) => Math.max(0, c - 1));
       }
     },
@@ -3618,7 +3623,8 @@ export default function App() {
       const startEpoch = obsAbortEpochRef.current;
       setActiveObsCount((c) => c + 1);
       try {
-        const meas1 = params.preMeasured?.meas1 ?? (await driver.measureSingle());
+        const meas1 =
+          params.preMeasured?.meas1 ?? (await driver.measureSingle({holdTrackingRestore: true}));
         if (obsAbortEpochRef.current !== startEpoch || params.shouldAbortStore?.()) {
           return undefined;
         }
@@ -3673,7 +3679,7 @@ export default function App() {
             if (obsAbortEpochRef.current !== startEpoch || params.shouldAbortStore?.()) {
               return undefined;
             }
-            meas2 = await driver.measureSingle();
+            meas2 = await driver.measureSingle({holdTrackingRestore: true});
             if (obsAbortEpochRef.current !== startEpoch || params.shouldAbortStore?.()) {
               return undefined;
             }
@@ -3818,6 +3824,7 @@ export default function App() {
         }
         return newObs;
       } finally {
+        await driver.restoreTrackingAfterStdRecord();
         setActiveObsCount((c) => Math.max(0, c - 1));
       }
     },
@@ -4725,7 +4732,7 @@ export default function App() {
               const hadTrk =
                 telemetry.edmMode !== 'DR' &&
                 (telemetry.trackingMode !== 'MANUAL' || telemetry.prismLocked);
-              void drv?.measureSingle().then((meas) => {
+              void drv?.measureSingle({holdTrackingRestore: hadTrk}).then((meas) => {
                 if (
                   !isStakeTrkContinuousRef.current &&
                   meas.edmMode !== 'DR' &&
@@ -4749,7 +4756,7 @@ export default function App() {
               releaseAfter &&
               telemetry.edmMode !== 'DR' &&
               (telemetry.trackingMode !== 'MANUAL' || telemetry.prismLocked);
-            void drv?.measureSingle().then((meas) => {
+            void drv?.measureSingle({holdTrackingRestore: hadTrk}).then((meas) => {
               if (
                 releaseAfter &&
                 !isStakeTrkContinuousRef.current &&
@@ -4989,12 +4996,12 @@ export default function App() {
     }
   }, []);
 
-  const handleMeasureSingle = useCallback(async () => {
+  const handleMeasureSingle = useCallback(async (options?: {holdTrackingRestore?: boolean}) => {
     const driver = driverRef.current!;
     const startEpoch = obsAbortEpochRef.current;
     setActiveObsCount((c) => c + 1);
     try {
-      const meas = await driver.measureSingle();
+      const meas = await driver.measureSingle(options);
       if (obsAbortEpochRef.current !== startEpoch) {
         return {...meas, lastMeasureError: '観測を中止しました'};
       }

@@ -121,7 +121,7 @@ interface StakeoutPanelProps {
   onOpenExchange: () => void;
   onOpenInspection?: () => void;
   onOpenTieDistance?: () => void;
-  onMeasureSingle?: () => Promise<S5Telemetry>;
+  onMeasureSingle?: (options?: {holdTrackingRestore?: boolean}) => Promise<S5Telemetry>;
   onCancelMeasure?: (silent?: boolean) => void;
   onSearchPrism?: () => Promise<boolean>;
   onCancelSearch?: () => void;
@@ -3076,7 +3076,7 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
                 try {
                   setSlewNoticeIsError(false);
                   setSlewNotice(null);
-                  const meas = await onMeasureSingle();
+                  const meas = await onMeasureSingle({holdTrackingRestore: hadTracking});
                   if (continuousActiveRef.current) {
                     shouldRelease = false;
                     return;

@@ -544,6 +544,7 @@ export class TrimbleS5Driver {
   private continuousTrkLastSearchAt = 0;
   private preTrkEdmMode: EdmMode | null = null;
   private preTrkTrackingMode: TrackingMode | null = null;
+  private stdPausedTrackingMode: TrackingMode | null = null;
   private wireTxChain: Promise<void> = Promise.resolve();
   private wireTxPending = 0;
   private lastWireTxAt = 0;
@@ -1977,7 +1978,7 @@ export class TrimbleS5Driver {
           getAndroidBridge()?.disconnect();
           reject(new Error('接続がタイムアウトしました (相手機器の電源・距離・ペアリング・通信方式を確認してください)'));
         }
-      }, 22000);
+      }, 26000);
 
       this.pendingAndroidConnectCancel = () => {
         if (!settled) {
@@ -2208,6 +2209,7 @@ export class TrimbleS5Driver {
     this.preDrFtConnectTargetType = 0;
     this.preTrkEdmMode = null;
     this.preTrkTrackingMode = null;
+    this.stdPausedTrackingMode = null;
     this.lastFtTiltErrorAt = 0;
     this.ftCleanMonitoringCount = 0;
     this.jogHoldWanted = false;
@@ -3563,7 +3565,30 @@ export class TrimbleS5Driver {
    * stops continuous TRK and active prism search, clears prismLocked,
    * and sends hardware MANUAL/unlock command even if local state already read MANUAL.
    */
+  public async restoreTrackingAfterStdRecord(): Promise<boolean> {
+    const saved = this.stdPausedTrackingMode;
+    this.stdPausedTrackingMode = null;
+    if (
+      !saved ||
+      saved === 'MANUAL' ||
+      this.continuousTrkActive ||
+      this.telemetry.edmMode === 'DR' ||
+      this.telemetry.targetKind === 'sheet' ||
+      this.telemetry.trackingMode !== 'MANUAL'
+    ) {
+      return false;
+    }
+    if (this.mode === 'android_ftconnect' && !this.ftConnectConnected) {
+      return false;
+    }
+    this.log('SYS', `STD記録完了のため追尾モードを復元 (${saved})`);
+    const ok = await this.setTrackingMode(saved, true);
+    this.emitTelemetry();
+    return ok;
+  }
+
   public async releaseAutoTracking(): Promise<boolean> {
+    this.stdPausedTrackingMode = null;
     this.manualUnlockGraceUntil = Date.now() + 2600;
     this.resetHardwarePrismLockDebounce();
     this.telemetry.prismLocked = false;
@@ -3876,16 +3901,13 @@ export class TrimbleS5Driver {
     this.emitTelemetry();
 
     const requirePrismLock = !isNonPrism && this.telemetry.targetKind !== 'sheet';
-    const wasAlreadyLocked =
-      requirePrismLock &&
-      this.telemetry.prismLocked &&
-      prevTrackingMode !== 'MANUAL';
+    const wasAlreadyLocked = requirePrismLock && this.telemetry.prismLocked;
 
-    // Sync hardware auto-tracking ON when starting 連続 only if not already locked in Autolock/Finelock.
-    // Sending SET_LOCK_MODE(10244) while already locked can momentarily drop hardware lock on S5
-    // and trigger an unwanted re-search.
+    // Never call searchPrism() when the prism is already caught.
+    // Only send SET_LOCK_MODE(10244) when switching up from MANUAL, so an already-locked
+    // Autolock/Finelock session doesn't momentarily drop lock and trigger an unwanted re-search.
     if (requirePrismLock) {
-      if (!wasAlreadyLocked) {
+      if (prevTrackingMode === 'MANUAL') {
         let trkOk = await this.setTrackingMode(desiredTrackingMode, true);
         if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) return;
         if (!trkOk) {
@@ -3962,7 +3984,7 @@ export class TrimbleS5Driver {
         const nowLoop = Date.now();
         const hasRecentLiveSd =
           this.continuousTrkLastStreamSdAt >= trkLoopStartAt &&
-          nowLoop - this.continuousTrkLastStreamSdAt < 4500;
+          nowLoop - this.continuousTrkLastStreamSdAt < 10000;
         const hasRecentShot =
           lastSuccessfulShotAt > 0 && nowLoop - lastSuccessfulShotAt < 6500;
         if (hasRecentLiveSd) {
@@ -3984,7 +4006,7 @@ export class TrimbleS5Driver {
         } else if (sawLockInContinuous) {
           const hasLiveUnlockEvidence =
             nowLoop - this.lastFtMonitoringAt < 4500 ||
-            (sawValid10556Stream && nowLoop - this.continuousTrkLastStreamSdAt >= 7000);
+            (sawValid10556Stream && nowLoop - this.continuousTrkLastStreamSdAt >= 10000);
           if (prismLostSinceAt === 0) {
             prismLostSinceAt = nowLoop;
           } else if (hasLiveUnlockEvidence && nowLoop - prismLostSinceAt >= 7000) {
@@ -4001,13 +4023,13 @@ export class TrimbleS5Driver {
         await new Promise((r) => setTimeout(r, 180));
         continue;
       }
-      // Keep FTConnect MSG_TRACKING_START(10550) running while 10556 streams fresh SD
-      // (with angles from either 10556 or 10810). Use forgiving thresholds so slow prism
-      // movement or brief EDM pauses do NOT kill a healthy tracking stream.
+      // Keep FTConnect MSG_TRACKING_START(10550) running while 10556 streams fresh SD.
+      // Because 10800 monitoring is paused during 10550, do NOT kill a healthy 10556 SD stream
+      // just because lastFtMonitoringAt stopped advancing or 10556 omitted HA/VA.
       if (this.mode === 'android_ftconnect' && ftTrackingStarted && !this.continuousTrkStreamStale) {
         if (!waitedForInitialStream) {
           waitedForInitialStream = true;
-          const deadline = trkLoopStartAt + 5000;
+          const deadline = trkLoopStartAt + 8000;
           while (
             this.continuousTrkActive &&
             myToken === this.continuousTrkToken &&
@@ -4031,30 +4053,28 @@ export class TrimbleS5Driver {
         }
         if (!this.continuousTrkStreamStale) {
           const now = Date.now();
-          const latestAngleAt = Math.max(
-            this.continuousTrkLastStreamAngleAt,
-            this.lastFtMonitoringAt
-          );
           const streamSilent =
             this.continuousTrkLastStreamSdAt < trkLoopStartAt ||
-            now - this.continuousTrkLastStreamSdAt >= 6500;
-          const streamAngleSilent =
-            latestAngleAt < trkLoopStartAt || now - latestAngleAt >= 6500;
+            now - this.continuousTrkLastStreamSdAt >= 10000;
           const angleMovedSinceSdChange =
             (Number.isFinite(this.continuousTrkLastStreamHa) &&
               Math.abs(signedAngleDiffRad(this.telemetry.haRad, this.continuousTrkLastStreamHa)) >
-                degToRad(1.5)) ||
+                degToRad(2.0)) ||
             (Number.isFinite(this.continuousTrkLastStreamVa) &&
               Math.abs(signedAngleDiffRad(this.telemetry.vaRad, this.continuousTrkLastStreamVa)) >
-                degToRad(1.5));
+                degToRad(2.0));
           const sdFrozenWhileMoving =
             angleMovedSinceSdChange &&
             this.continuousTrkLastStreamChangedAt >= trkLoopStartAt &&
-            now - this.continuousTrkLastStreamChangedAt >= 7000;
-          if (!streamSilent && !streamAngleSilent && !sdFrozenWhileMoving) {
+            now - this.continuousTrkLastStreamChangedAt >= 10000;
+          if (!streamSilent && !sdFrozenWhileMoving) {
             await new Promise((r) => setTimeout(r, 120));
             continue;
           }
+          this.log(
+            'SYS',
+            `10556 SD更新停止 (silent=${streamSilent}, frozen=${sdFrozenWhileMoving}) -> 通常測距(10500)へ切替`
+          );
           this.continuousTrkStreamStale = true;
           this.continuousTrkForceDirectObserve = true;
         }
@@ -5489,18 +5509,31 @@ export class TrimbleS5Driver {
     this.measureChain = null;
   }
 
-  public measureSingle(): Promise<S5Telemetry> {
+  public measureSingle(options?: {holdTrackingRestore?: boolean}): Promise<S5Telemetry> {
     if (this.measureChain) return this.measureChain;
-    const p = this.measureSingleImpl().finally(() => {
-      if (this.measureChain === p) {
-        this.measureChain = null;
-      }
-    });
+    const holdRestore = Boolean(options?.holdTrackingRestore);
+    const p = this.measureSingleImpl(options)
+      .then(async (res) => {
+        if (!holdRestore && this.stdPausedTrackingMode) {
+          const savedErr = res.lastMeasureError;
+          await this.restoreTrackingAfterStdRecord();
+          const latest = this.getTelemetry();
+          return savedErr ? {...latest, lastMeasureError: savedErr} : latest;
+        }
+        return res;
+      })
+      .finally(() => {
+        if (this.measureChain === p) {
+          this.measureChain = null;
+        }
+      });
     this.measureChain = p;
     return p;
   }
 
-  private async measureSingleImpl(): Promise<S5Telemetry> {
+  private async measureSingleImpl(_options?: {
+    holdTrackingRestore?: boolean;
+  }): Promise<S5Telemetry> {
     const myToken = ++this.measureToken;
     this.measureAbortedSilent = false;
     this.telemetry.lastMeasureError = undefined;
@@ -5509,32 +5542,27 @@ export class TrimbleS5Driver {
     this.emitTelemetry();
 
     // Only step EDM mode down from TRK to STD outside continuous mode.
-    // Do NOT forcibly disable auto-tracking before shooting (station setup & locked shots need it);
-    // Stakeout normal 観測 explicitly releases auto-tracking AFTER the shot completes.
     if (!this.continuousTrkActive && this.telemetry.edmMode === 'TRK') {
       this.telemetry.edmMode = this.preTrkEdmMode ?? 'STD';
     }
 
-    if (this.mode === 'simulator') {
-      this.log('TX', `単発測距 EDM 0x69 (${this.telemetry.edmMode} · SIM)`);
-      const delay =
-        this.telemetry.edmMode === 'TRK'
-          ? 90
-          : this.telemetry.edmMode === 'FSTD'
-          ? 110
-          : this.telemetry.edmMode === 'DR'
-          ? 950
-          : 850;
-      await new Promise<void>((r) => {
-        this.simMeasureResolve = () => {
-          this.simMeasureResolve = null;
-          this.simMeasureTimer = null;
-          r();
-        };
-        this.simMeasureTimer = window.setTimeout(() => {
-          this.simMeasureResolve?.();
-        }, delay);
-      });
+    // STD: turn tracking OFF immediately before measuring so angles cannot shift during the shot.
+    // FSTD: keep tracking ON for fast averaged measurement.
+    const shouldPauseTrackingForStd =
+      !this.continuousTrkActive &&
+      this.telemetry.edmMode === 'STD' &&
+      this.telemetry.targetKind !== 'sheet' &&
+      this.telemetry.trackingMode !== 'MANUAL';
+    if (shouldPauseTrackingForStd) {
+      const prevMode = this.telemetry.trackingMode;
+      if (!this.stdPausedTrackingMode) {
+        this.stdPausedTrackingMode = prevMode;
+      }
+      this.log('SYS', `STD測距のため追尾を一旦OFF (${prevMode} -> MANUAL)`);
+      await this.setTrackingMode('MANUAL', true);
+      if (this.mode === 'android_ftconnect') {
+        await new Promise((r) => setTimeout(r, 120));
+      }
       if (myToken === this.measureAbortedToken) {
         this.telemetry.isMeasuring = false;
         this.telemetry.lastMeasureError = this.measureAbortedSilent
@@ -5543,73 +5571,135 @@ export class TrimbleS5Driver {
         this.emitTelemetry();
         return this.getTelemetry();
       }
+    }
 
-      if (
-        this.continuousTrkActive &&
-        this.telemetry.edmMode !== 'DR' &&
-        this.telemetry.trackingMode !== 'MANUAL' &&
-        !this.telemetry.prismLocked &&
-        !this.telemetry.isSlewing &&
-        !this.slewLoopActive
-      ) {
-        this.checkSimulatedPrismLock();
+    if (this.mode === 'simulator') {
+      const isFstdSim = this.telemetry.edmMode === 'FSTD' && !this.continuousTrkActive;
+      this.log('TX', `単発測距 EDM 0x69 (${this.telemetry.edmMode} · SIM)`);
+      const delay =
+        this.telemetry.edmMode === 'TRK'
+          ? 90
+          : this.telemetry.edmMode === 'FSTD'
+          ? 50
+          : this.telemetry.edmMode === 'DR'
+          ? 950
+          : 850;
+      const sampleCount = isFstdSim ? 3 : 1;
+      let sinHa = 0;
+      let cosHa = 0;
+      let sinVa = 0;
+      let cosVa = 0;
+      let sdSum = 0;
+      let collected = 0;
+
+      for (let i = 0; i < sampleCount; i++) {
+        await new Promise<void>((r) => {
+          this.simMeasureResolve = () => {
+            this.simMeasureResolve = null;
+            this.simMeasureTimer = null;
+            r();
+          };
+          this.simMeasureTimer = window.setTimeout(() => {
+            this.simMeasureResolve?.();
+          }, delay);
+        });
+        if (myToken === this.measureAbortedToken) {
+          this.telemetry.isMeasuring = false;
+          this.telemetry.lastMeasureError = this.measureAbortedSilent
+            ? '連続測距を停止しました'
+            : '観測を中止しました';
+          this.emitTelemetry();
+          return this.getTelemetry();
+        }
+
+        if (
+          this.continuousTrkActive &&
+          this.telemetry.edmMode !== 'DR' &&
+          this.telemetry.trackingMode !== 'MANUAL' &&
+          !this.telemetry.prismLocked &&
+          !this.telemetry.isSlewing &&
+          !this.slewLoopActive
+        ) {
+          this.checkSimulatedPrismLock();
+        }
+
+        const simAlignedToPrism = (() => {
+          if (this.telemetry.isSlewing || this.slewLoopActive) return false;
+          const {azimuthRad, hd} = calcAzimuthAndDist(
+            this.station.stationX,
+            this.station.stationY,
+            this.station.stationZ,
+            this.simPrism.x,
+            this.simPrism.y,
+            this.simPrism.z
+          );
+          const sf = this.scaleFactor > 0 ? this.scaleFactor : 1.0;
+          const rawVd = this.simPrism.z + this.currentHt - (this.station.stationZ + this.station.hi);
+          const prismHa = normalizeRad(azimuthRad - this.station.backsightZeroOffsetRad);
+          const prismVa = normalizeRad(Math.atan2(hd / sf, rawVd));
+          const f1Ha =
+            this.telemetry.face === 1
+              ? this.telemetry.haRad
+              : normalizeRad(this.telemetry.haRad - Math.PI);
+          const f1Va =
+            this.telemetry.face === 1
+              ? this.telemetry.vaRad
+              : normalizeRad(Math.PI * 2 - this.telemetry.vaRad);
+          return (
+            Math.abs(signedAngleDiffRad(prismHa, f1Ha)) < degToRad(6) &&
+            Math.abs(signedAngleDiffRad(prismVa, f1Va)) < degToRad(6)
+          );
+        })();
+
+        if (
+          this.telemetry.edmMode !== 'DR' &&
+          (this.telemetry.prismLocked || wasPrismLockedBeforeManual || simAlignedToPrism) &&
+          !this.telemetry.isSlewing &&
+          !this.slewLoopActive
+        ) {
+          this.syncSimFromPrism(true);
+          const noiseMm = (Math.random() - 0.5) * 0.002;
+          const noiseRad = degToRad((Math.random() - 0.5) / 3600);
+          this.telemetry.sd = Math.max(0.5, this.telemetry.sd + noiseMm);
+          this.telemetry.haRad = normalizeRad(this.telemetry.haRad + noiseRad);
+          this.telemetry.hd = Math.abs(this.telemetry.sd * Math.sin(this.telemetry.vaRad));
+          this.telemetry.vd = this.telemetry.sd * Math.cos(this.telemetry.vaRad);
+        } else {
+          const slopeSin = Math.max(0.15, Math.abs(Math.sin(this.telemetry.vaRad)));
+          const baseHd = this.telemetry.hd > 1 ? this.telemetry.hd : 22.4;
+          this.telemetry.hd = baseHd + (Math.random() - 0.5) * 0.003;
+          this.telemetry.sd = this.telemetry.hd / slopeSin;
+          this.telemetry.vd = this.telemetry.sd * Math.cos(this.telemetry.vaRad);
+        }
+
+        if (isFstdSim) {
+          sinHa += Math.sin(this.telemetry.haRad);
+          cosHa += Math.cos(this.telemetry.haRad);
+          sinVa += Math.sin(this.telemetry.vaRad);
+          cosVa += Math.cos(this.telemetry.vaRad);
+          sdSum += this.telemetry.sd;
+          collected += 1;
+        }
       }
 
-      const simAlignedToPrism = (() => {
-        if (this.telemetry.isSlewing || this.slewLoopActive) return false;
-        const {azimuthRad, hd} = calcAzimuthAndDist(
-          this.station.stationX,
-          this.station.stationY,
-          this.station.stationZ,
-          this.simPrism.x,
-          this.simPrism.y,
-          this.simPrism.z
-        );
-        const sf = this.scaleFactor > 0 ? this.scaleFactor : 1.0;
-        const rawVd = this.simPrism.z + this.currentHt - (this.station.stationZ + this.station.hi);
-        const prismHa = normalizeRad(azimuthRad - this.station.backsightZeroOffsetRad);
-        const prismVa = normalizeRad(Math.atan2(hd / sf, rawVd));
-        const f1Ha =
-          this.telemetry.face === 1
-            ? this.telemetry.haRad
-            : normalizeRad(this.telemetry.haRad - Math.PI);
-        const f1Va =
-          this.telemetry.face === 1
-            ? this.telemetry.vaRad
-            : normalizeRad(Math.PI * 2 - this.telemetry.vaRad);
-        return (
-          Math.abs(signedAngleDiffRad(prismHa, f1Ha)) < degToRad(6) &&
-          Math.abs(signedAngleDiffRad(prismVa, f1Va)) < degToRad(6)
-        );
-      })();
-
-      if (
-        this.telemetry.edmMode !== 'DR' &&
-        (this.telemetry.prismLocked || wasPrismLockedBeforeManual || simAlignedToPrism) &&
-        !this.telemetry.isSlewing &&
-        !this.slewLoopActive
-      ) {
-        this.syncSimFromPrism(true);
-        const noiseMm = (Math.random() - 0.5) * 0.002;
-        const noiseRad = degToRad((Math.random() - 0.5) / 3600);
-        this.telemetry.sd = Math.max(0.5, this.telemetry.sd + noiseMm);
-        this.telemetry.haRad = normalizeRad(this.telemetry.haRad + noiseRad);
+      if (isFstdSim && collected > 0) {
+        this.telemetry.haRad = normalizeRad(Math.atan2(sinHa, cosHa));
+        this.telemetry.vaRad = normalizeRad(Math.atan2(sinVa, cosVa));
+        this.telemetry.sd = sdSum / collected;
         this.telemetry.hd = Math.abs(this.telemetry.sd * Math.sin(this.telemetry.vaRad));
-        this.telemetry.vd = this.telemetry.sd * Math.cos(this.telemetry.vaRad);
-      } else {
-        const slopeSin = Math.max(0.15, Math.abs(Math.sin(this.telemetry.vaRad)));
-        const baseHd = this.telemetry.hd > 1 ? this.telemetry.hd : 22.4;
-        this.telemetry.hd = baseHd + (Math.random() - 0.5) * 0.003;
-        this.telemetry.sd = this.telemetry.hd / slopeSin;
         this.telemetry.vd = this.telemetry.sd * Math.cos(this.telemetry.vaRad);
       }
 
       this.bumpSdSeq();
       this.log(
         'RX',
-        `MEAS HA=${formatAngleShort(this.telemetry.haRad)} VA=${formatAngleShort(
-          this.telemetry.vaRad
-        )} SD=${this.telemetry.sd.toFixed(4)}m`
+        isFstdSim
+          ? `FSTD 高速測距・角度平均(${collected}回) HA=${formatAngleShort(
+              this.telemetry.haRad
+            )} VA=${formatAngleShort(this.telemetry.vaRad)} SD=${this.telemetry.sd.toFixed(4)}m`
+          : `MEAS HA=${formatAngleShort(this.telemetry.haRad)} VA=${formatAngleShort(
+              this.telemetry.vaRad
+            )} SD=${this.telemetry.sd.toFixed(4)}m`
       );
       this.telemetry.lastMeasureError = undefined;
       this.telemetry.isMeasuring = false;
@@ -5695,15 +5785,22 @@ export class TrimbleS5Driver {
           this.ftConnectSettingsSyncUntil,
           Date.now() + observeRpcTimeoutMs
         );
-        // Use fast tracking read ONLY during active continuous tracking when 10556 stream is not stale;
-        // single-shot 観測 always runs direct OBSERVE_VHSD(10500)
+        // FSTD (single-shot) and continuous TRK/FSTD use fast tracking read with angle averaging;
+        // STD always runs precision direct OBSERVE_VHSD(10500) with tracking paused.
         const isFastFtMode =
-          this.continuousTrkActive &&
-          !this.continuousTrkForceDirectObserve &&
-          (this.telemetry.edmMode === 'FSTD' || this.telemetry.edmMode === 'TRK');
+          (this.telemetry.edmMode === 'FSTD' && this.telemetry.targetKind !== 'sheet') ||
+          (this.continuousTrkActive &&
+            !this.continuousTrkForceDirectObserve &&
+            (this.telemetry.edmMode === 'FSTD' || this.telemetry.edmMode === 'TRK'));
         this.log(
           'TX',
-          `FTConnect 測距観測 (${isFastFtMode ? 'TRK連続高速' : 'OBSERVE_VHSD 10500'} · ${this.telemetry.edmMode}/${this.telemetry.targetKind ?? 'prism'})`
+          `FTConnect 測距観測 (${
+            isFastFtMode
+              ? this.continuousTrkActive
+                ? 'TRK連続高速'
+                : 'FSTD高速追尾+角度平均'
+              : 'OBSERVE_VHSD 10500'
+          } · ${this.telemetry.edmMode}/${this.telemetry.targetKind ?? 'prism'})`
         );
         try {
           const res = await this.callFtConnectRpc(
@@ -5749,6 +5846,9 @@ export class TrimbleS5Driver {
             this.applyHardwarePrismLocked(res.prismLocked);
           }
           if (typeof res.batteryPct === 'number') this.telemetry.batteryPct = res.batteryPct;
+          if (typeof res.avgCount === 'number' && res.avgCount > 1) {
+            this.log('RX', `FTConnect FSTD 角度平均適用 (${res.avgCount}サンプル)`);
+          }
 
           const resErr = typeof res.error === 'string' ? res.error.trim() : '';
           const explicitFail = res.ok === false;
