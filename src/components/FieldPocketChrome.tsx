@@ -2609,9 +2609,155 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
               )}
 
               <div className="w-full h-full min-w-0 min-h-0 [container-type:size] flex items-center justify-center">
+              <div className="relative w-[min(98cqw,98cqh)] h-[min(98cqw,98cqh)] flex items-center justify-center">
+                {/* Corner Arrow-Shaped Step Slew Buttons: 左上=左, 右上=上, 左下=下, 右下=右 */}
+                <button
+                  type="button"
+                  aria-label={`左へ${fmtStepDeg(stepHaDeg)}度旋回`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => handleStepTurn('left')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                    isTabletRemote
+                      ? 'top-1 left-0 w-[104px] h-[66px]'
+                      : 'top-0 -left-1 w-[74px] h-[48px]'
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 88 56"
+                    className="w-full h-full drop-shadow-sm overflow-visible"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M4 28 L34 4 L34 14 L84 14 L84 42 L34 42 L34 52 Z"
+                      strokeLinejoin="round"
+                      strokeWidth="3.5"
+                      className="fill-[#FEF9C3] stroke-[#B45309] group-hover:fill-[#FEF08A] group-active:fill-[#F59E0B] transition-colors"
+                    />
+                    <text
+                      x="51"
+                      y="28.5"
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={fmtStepDeg(stepHaDeg).length >= 4 ? '14' : '16.5'}
+                      fontWeight="900"
+                      fill="#0F172A"
+                      className="font-mono tabular-nums pointer-events-none"
+                    >
+                      {fmtStepDeg(stepHaDeg)}°
+                    </text>
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`上へ${fmtStepDeg(stepVaDeg)}度旋回`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => handleStepTurn('up')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                    isTabletRemote
+                      ? 'top-0 right-1 w-[78px] h-[88px]'
+                      : '-top-1 -right-1 w-[56px] h-[64px]'
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 64 78"
+                    className="w-full h-full drop-shadow-sm overflow-visible"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M32 4 L60 34 L53 34 L53 74 L11 74 L11 34 L4 34 Z"
+                      strokeLinejoin="round"
+                      strokeWidth="3.5"
+                      className="fill-[#FEF9C3] stroke-[#B45309] group-hover:fill-[#FEF08A] group-active:fill-[#F59E0B] transition-colors"
+                    />
+                    <text
+                      x="32"
+                      y="49"
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={fmtStepDeg(stepVaDeg).length >= 4 ? '13.5' : '16'}
+                      fontWeight="900"
+                      fill="#0F172A"
+                      className="font-mono tabular-nums pointer-events-none"
+                    >
+                      {fmtStepDeg(stepVaDeg)}°
+                    </text>
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`下へ${fmtStepDeg(stepVaDeg)}度旋回`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => handleStepTurn('down')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                    isTabletRemote
+                      ? 'bottom-0 left-1 w-[78px] h-[88px]'
+                      : '-bottom-1 -left-1 w-[56px] h-[64px]'
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 64 78"
+                    className="w-full h-full drop-shadow-sm overflow-visible"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M11 4 L53 4 L53 44 L60 44 L32 74 L4 44 L11 44 Z"
+                      strokeLinejoin="round"
+                      strokeWidth="3.5"
+                      className="fill-[#FEF9C3] stroke-[#B45309] group-hover:fill-[#FEF08A] group-active:fill-[#F59E0B] transition-colors"
+                    />
+                    <text
+                      x="32"
+                      y="29"
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={fmtStepDeg(stepVaDeg).length >= 4 ? '13.5' : '16'}
+                      fontWeight="900"
+                      fill="#0F172A"
+                      className="font-mono tabular-nums pointer-events-none"
+                    >
+                      {fmtStepDeg(stepVaDeg)}°
+                    </text>
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  aria-label={`右へ${fmtStepDeg(stepHaDeg)}度旋回`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => handleStepTurn('right')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                    isTabletRemote
+                      ? 'bottom-1 right-0 w-[104px] h-[66px]'
+                      : 'bottom-0 -right-1 w-[74px] h-[48px]'
+                  }`}
+                >
+                  <svg
+                    viewBox="0 0 88 56"
+                    className="w-full h-full drop-shadow-sm overflow-visible"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M4 14 L54 14 L54 4 L84 28 L54 52 L54 42 L4 42 Z"
+                      strokeLinejoin="round"
+                      strokeWidth="3.5"
+                      className="fill-[#FEF9C3] stroke-[#B45309] group-hover:fill-[#FEF08A] group-active:fill-[#F59E0B] transition-colors"
+                    />
+                    <text
+                      x="37"
+                      y="28.5"
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      fontSize={fmtStepDeg(stepHaDeg).length >= 4 ? '14' : '16.5'}
+                      fontWeight="900"
+                      fill="#0F172A"
+                      className="font-mono tabular-nums pointer-events-none"
+                    >
+                      {fmtStepDeg(stepHaDeg)}°
+                    </text>
+                  </svg>
+                </button>
               <svg
                 viewBox="0 0 300 300"
-                className="w-[min(98cqw,98cqh)] h-[min(98cqw,98cqh)] drop-shadow-md touch-none select-none"
+                className="w-[82%] h-[82%] drop-shadow-md touch-none select-none"
                 onPointerUp={(e) => endWedgeHold(e.pointerId)}
                 onPointerCancel={(e) => endWedgeHold(e.pointerId)}
                 onContextMenu={(e) => e.preventDefault()}
@@ -2889,6 +3035,7 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                 )}
               </svg>
               </div>
+              </div>
             </div>
             </div>
 
@@ -2975,54 +3122,6 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                   {telemetry.isSearching ? 'サーチ中止' : '旋回停止'}
                 </button>
               )}
-            </div>
-
-            {/* Fixed-Angle Step Buttons (Left, Up, Down, Right) */}
-            <div className={`w-full grid grid-cols-4 shrink-0 ${isTabletRemote ? 'gap-2.5' : 'gap-1.5'}`}>
-              <button
-                type="button"
-                aria-label={`左へ${fmtStepDeg(stepHaDeg)}度旋回`}
-                onClick={() => handleStepTurn('left')}
-                className={`bg-[#FEF9C3] hover:bg-[#FEF08A] active:bg-[#F59E0B] border-2 border-[#B45309] text-slate-950 font-mono font-extrabold shadow-xs flex items-center justify-center gap-0.5 touch-manipulation whitespace-nowrap ${
-                  isTabletRemote ? 'h-10 px-2 rounded-xl text-sm' : 'h-8 px-1 rounded-lg text-[11px]'
-                }`}
-              >
-                <ArrowLeft className={isTabletRemote ? 'w-4 h-4 shrink-0' : 'w-3.5 h-3.5 shrink-0'} strokeWidth={2.8} />
-                <span className="tabular-nums leading-none">{fmtStepDeg(stepHaDeg)}°</span>
-              </button>
-              <button
-                type="button"
-                aria-label={`上へ${fmtStepDeg(stepVaDeg)}度旋回`}
-                onClick={() => handleStepTurn('up')}
-                className={`bg-[#FEF9C3] hover:bg-[#FEF08A] active:bg-[#F59E0B] border-2 border-[#B45309] text-slate-950 font-mono font-extrabold shadow-xs flex items-center justify-center gap-0.5 touch-manipulation whitespace-nowrap ${
-                  isTabletRemote ? 'h-10 px-2 rounded-xl text-sm' : 'h-8 px-1 rounded-lg text-[11px]'
-                }`}
-              >
-                <ArrowUp className={isTabletRemote ? 'w-4 h-4 shrink-0' : 'w-3.5 h-3.5 shrink-0'} strokeWidth={2.8} />
-                <span className="tabular-nums leading-none">{fmtStepDeg(stepVaDeg)}°</span>
-              </button>
-              <button
-                type="button"
-                aria-label={`下へ${fmtStepDeg(stepVaDeg)}度旋回`}
-                onClick={() => handleStepTurn('down')}
-                className={`bg-[#FEF9C3] hover:bg-[#FEF08A] active:bg-[#F59E0B] border-2 border-[#B45309] text-slate-950 font-mono font-extrabold shadow-xs flex items-center justify-center gap-0.5 touch-manipulation whitespace-nowrap ${
-                  isTabletRemote ? 'h-10 px-2 rounded-xl text-sm' : 'h-8 px-1 rounded-lg text-[11px]'
-                }`}
-              >
-                <ArrowDown className={isTabletRemote ? 'w-4 h-4 shrink-0' : 'w-3.5 h-3.5 shrink-0'} strokeWidth={2.8} />
-                <span className="tabular-nums leading-none">{fmtStepDeg(stepVaDeg)}°</span>
-              </button>
-              <button
-                type="button"
-                aria-label={`右へ${fmtStepDeg(stepHaDeg)}度旋回`}
-                onClick={() => handleStepTurn('right')}
-                className={`bg-[#FEF9C3] hover:bg-[#FEF08A] active:bg-[#F59E0B] border-2 border-[#B45309] text-slate-950 font-mono font-extrabold shadow-xs flex items-center justify-center gap-0.5 touch-manipulation whitespace-nowrap ${
-                  isTabletRemote ? 'h-10 px-2 rounded-xl text-sm' : 'h-8 px-1 rounded-lg text-[11px]'
-                }`}
-              >
-                <ArrowRight className={isTabletRemote ? 'w-4 h-4 shrink-0' : 'w-3.5 h-3.5 shrink-0'} strokeWidth={2.8} />
-                <span className="tabular-nums leading-none">{fmtStepDeg(stepHaDeg)}°</span>
-              </button>
             </div>
             </div>
             </>

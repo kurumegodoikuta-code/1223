@@ -196,6 +196,7 @@ class FtConnectTransport(
     @Volatile private var lastKnownPrismLocked: Boolean? = null
     @Volatile private var lastLoggedAutoLockRaw: String? = null
     @Volatile private var lastTargetSwitchAtMs: Long = 0L
+    @Volatile private var lastLinkDownAtMs: Long = 0L
 
     private fun clearCachedTrackingSample() {
         lastTrackingSample = null
@@ -923,6 +924,8 @@ class FtConnectTransport(
             }
 
             MSG_TRACKING_STATE_CHANGED -> {
+                val rawTrkState = data?.getString("tracking_state")?.trim()?.lowercase()
+                val isTransitioning = rawTrkState == "starting" || rawTrkState == "stopping"
                 val autoLockAllowed = targetLockExplicitByUser && cachedTargetLockMode != 0 && cachedTargetType != 1
                 val explicitLocked = readTrackingLockState(data)
                 val err = data?.getString("error_message")
@@ -931,7 +934,12 @@ class FtConnectTransport(
                 val sd = if (data != null) readSlantDistanceCompat(data) else Double.NaN
                 val hasValidSd = ha.isFinite() && va.isFinite() && sd.isFinite() && sd > 0.001
                 val emitDistance = isTrackingSessionActive || isObserving
-                val locked = if (!autoLockAllowed) false else explicitLocked
+                // Ignore transient auto_lock_state=false emitted during 10550 Starting/Stopping transitions
+                val locked = when {
+                    !autoLockAllowed -> false
+                    isTransitioning && explicitLocked == false -> null
+                    else -> explicitLocked
+                }
                 if (locked != null) {
                     lastKnownPrismLocked = locked
                 }
@@ -967,6 +975,7 @@ class FtConnectTransport(
             }
 
             MSG_LINKDOWN_TRIMBLE_TS -> {
+                lastLinkDownAtMs = System.currentTimeMillis()
                 isConnected = false
                 wantMonitoring = false
                 isMonitoringActive = false
@@ -1155,18 +1164,34 @@ class FtConnectTransport(
             })
         }
 
-        // 3. Connect Bluetooth TS via FTConnect
+        // 3. Wait briefly if we just received LINKDOWN so FTConnect finishes releasing the old RFCOMM socket
+        val sinceLinkDown = if (lastLinkDownAtMs > 0L) System.currentTimeMillis() - lastLinkDownAtMs else Long.MAX_VALUE
+        if (sinceLinkDown in 0L until 1800L) {
+            delay(1800L - sinceLinkDown)
+        }
+
+        // 4. Connect Bluetooth TS via FTConnect
         val connBundle = Bundle().apply {
             putString("connect_bluetooth_address", address)
             putInt("connect_device_type", deviceType)
         }
-        val connRes = request(
-            MSG_CONNECT_TS_BLUETOOTH,
-            MSG_CONNECT_TS_BLUETOOTH_RESPONSE,
-            connBundle,
-            35000
-        )
+        emitJsonEvent("ft_log") {
+            put("message", "IPC TX CONNECT_TS_BLUETOOTH(10050) addr=$address type=$deviceType")
+        }
+        val connRes = try {
+            request(
+                MSG_CONNECT_TS_BLUETOOTH,
+                MSG_CONNECT_TS_BLUETOOTH_RESPONSE,
+                connBundle,
+                35000
+            )
+        } catch (_: TimeoutCancellationException) {
+            throw IllegalStateException("FTConnect BT接続応答がタイムアウトしました (35秒 · FTConnect側の接続状態を確認してください)")
+        }
         val connOk = connRes?.let { readBooleanCompat(it, "connect_bluetooth_result", false) } ?: false
+        emitJsonEvent("ft_log") {
+            put("message", "IPC RX CONNECT_TS_BLUETOOTH_RESPONSE(10055) ok=$connOk ${summarizeBundle(connRes)}")
+        }
         if (!connOk) {
             val errMsg = connRes?.getString("error_message")
             throw IllegalStateException(
@@ -1175,6 +1200,7 @@ class FtConnectTransport(
             )
         }
 
+        lastLinkDownAtMs = 0L
         isConnected = true
         settingsLoadedFromService = false
         settingsCommitted = false
@@ -2378,10 +2404,10 @@ class FtConnectTransport(
         try {
             runCatching { requestRawIpc(MSG_SEARCH_STOP, MSG_SEARCH_STOP_RESPONSE, null, 1500) }
             if (idleWaiter != null && isSearchHardwareBusy) {
-                val waited = withTimeoutOrNull(4000L) { idleWaiter.await() }
+                val waited = withTimeoutOrNull(2000L) { idleWaiter.await() }
                 if (waited == null) {
                     emitJsonEvent("ft_log") {
-                        put("message", "IPC SEARCH_STOP 後の NotSearching 待機タイムアウト(4000ms)")
+                        put("message", "IPC SEARCH_STOP 後の NotSearching 待機タイムアウト(2000ms)")
                     }
                 }
                 isSearchHardwareBusy = false
@@ -3010,10 +3036,34 @@ class FtConnectTransport(
         pauseMonitoringLocked()
         try {
             emitJsonEvent("ft_log") {
-                put("message", "IPC TX SET_LOCK_MODE lockMode=$lockMode (cached=$cachedTargetLockMode targetType=$cachedTargetType targetId=$cachedActiveTargetId)")
+                put("message", "IPC TX SET_LOCK_MODE lockMode=$lockMode (cached=$cachedTargetLockMode targetType=$cachedTargetType targetId=$cachedActiveTargetId committed=$settingsCommitted)")
             }
             val prevExplicit = targetLockExplicitByUser
             targetLockExplicitByUser = lockMode != 0
+            if (lockMode != 0 && !settingsCommitted) {
+                if (!settingsLoadedFromService) {
+                    runCatching { requestRawIpc(MSG_GET_SETTING_PARAM, MSG_GET_SETTING_PARAM_RESPONSE, null, 3000) }
+                }
+                val commitType = if (cachedTargetType == 1) 0 else cachedTargetType
+                val commitWireType = wireTypeFor(commitType)
+                val commitId = if (commitType == 1) 0 else {
+                    if (cachedActiveTargetId > 0) cachedActiveTargetId else cachedPrismTargetId
+                }
+                val commitRes = runCatching {
+                    sendSettingParamRaw(commitType, commitId, cachedUseLaser, cachedGuideLight, lockMode)
+                }.getOrNull()
+                val commitOk = commitRes?.let { readResultFlag(it, "set_parameter_result", "result") } ?: false
+                emitJsonEvent("ft_log") {
+                    put("message", "IPC TX SET_SETTING_PARAM(lock-commit) ok=$commitOk wireType=$commitWireType lock=$lockMode ${commitRes?.let { summarizeBundle(it) } ?: "timeout"}")
+                }
+                if (commitOk) {
+                    cachedTargetType = commitType
+                    cachedWireTargetType = commitWireType
+                    cachedActiveTargetId = commitId
+                    settingsCommitted = true
+                    kotlinx.coroutines.delay(80)
+                }
+            }
             val ok = try {
                 setLockModeRaw(lockMode)
             } catch (e: Throwable) {
@@ -3362,10 +3412,15 @@ class FtConnectTransport(
         searchStateChannel = null
         monitoringLockWaiter?.cancel()
         monitoringLockWaiter = null
-        if (serviceBound && serviceMessenger != null) {
+        val wasBound = serviceBound && serviceMessenger != null
+        val hadRecentLinkDown = lastLinkDownAtMs > 0L && (System.currentTimeMillis() - lastLinkDownAtMs) < 15000L
+        if (wasBound) {
             if (wasConnected) {
-                runCatching { requestRawIpc(MSG_MONITORING_STOP, MSG_MONITORING_STOP_RESPONSE, null, 1000) }
-                runCatching { requestRawIpc(MSG_DISCONNECT_TRIMBLE_TS, MSG_DISCONNECT_TRIMBLE_TS_RESPONSE, null, 1500) }
+                runCatching { requestRawIpc(MSG_MONITORING_STOP, MSG_MONITORING_STOP_RESPONSE, null, 800) }
+                runCatching { requestRawIpc(MSG_DISCONNECT_TRIMBLE_TS, MSG_DISCONNECT_TRIMBLE_TS_RESPONSE, null, 1200) }
+            } else if (hadRecentLinkDown) {
+                runCatching { requestRawIpc(MSG_DISCONNECT_TRIMBLE_TS, MSG_DISCONNECT_TRIMBLE_TS_RESPONSE, null, 900) }
+                lastLinkDownAtMs = 0L
             }
             runCatching { context.unbindService(serviceConnection) }
         }
@@ -3375,5 +3430,8 @@ class FtConnectTransport(
         pendingResponses.clear()
         requestToResponseMap.clear()
         connectionLabel = "FTConnect未接続"
+        if (wasBound) {
+            delay(150)
+        }
     }
 }

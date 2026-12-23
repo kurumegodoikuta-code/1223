@@ -1794,7 +1794,7 @@ export default function App() {
       setConnectionError('自動再接続中...');
       showConnectionBanner('info', 'TS通信が切断されました', '自動再接続を試みています...');
       try {
-        for (const delayMs of [700, 1800]) {
+        for (const delayMs of [1500, 3000]) {
           await waitMs(delayMs);
           if (cancelledReconnect || !driver.hasReconnectTarget()) return;
           const ok = await driver.attemptReconnect();

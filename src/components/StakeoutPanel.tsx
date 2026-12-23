@@ -1381,7 +1381,9 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
   const continuousSawLockRef = useRef(false);
   const continuousLossTimerRef = useRef<number | null>(null);
 
-  // Stop 連続 automatically once the prism is lost (after a short 1.5s confirm window)
+  // Stop 連続 automatically once the prism is truly lost.
+  // When the driver's startTrkContinuous loop is active, it owns confirmed loss detection
+  // so this component won't prematurely abort during 10550 startup or in-flight 10500 shots.
   useEffect(() => {
     const clearLossTimer = () => {
       if (continuousLossTimerRef.current !== null) {
@@ -1393,6 +1395,9 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
       selectedPrism.kind === 'nonprism' ||
       Boolean(selectedPrism.isNonPrism) ||
       telemetry.edmMode === 'DR';
+    const driverOwnsContinuous = Boolean(
+      onStartTrkContinuousRef.current && onStopTrkContinuousRef.current
+    );
     if (!isContinuous || isNonPrismTarget) {
       clearLossTimer();
       if (!isContinuous) continuousSawLockRef.current = false;
@@ -1403,10 +1408,15 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
       clearLossTimer();
       return clearLossTimer;
     }
+    if (driverOwnsContinuous) {
+      clearLossTimer();
+      return clearLossTimer;
+    }
     if (
       continuousSawLockRef.current &&
       !telemetry.isSlewing &&
       !telemetry.isSearching &&
+      !telemetry.isMeasuring &&
       continuousLossTimerRef.current === null
     ) {
       continuousLossTimerRef.current = window.setTimeout(() => {
@@ -1418,7 +1428,7 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
         setSlewNotice('プリズムを見失ったため連続測距を停止しました');
         playErrorBeep(soundSettingsRef.current);
         void onStopTrkContinuousRef.current?.();
-      }, 1500);
+      }, 3500);
     }
     return clearLossTimer;
   }, [
@@ -1426,6 +1436,7 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
     isPrismCaught,
     telemetry.isSlewing,
     telemetry.isSearching,
+    telemetry.isMeasuring,
     telemetry.edmMode,
     selectedPrism.kind,
     selectedPrism.isNonPrism,
@@ -1446,8 +1457,9 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
       void startFn((meas) => {
         if (cancelled || !continuousActiveRef.current) return;
         const ok = recordStakeSnapshotRef.current(meas);
-        if (
-          !ok &&
+        if (ok) {
+          continuousSawLockRef.current = true;
+        } else if (
           meas.lastMeasureError &&
           !meas.lastMeasureError.includes('中止') &&
           !meas.lastMeasureError.includes('停止')

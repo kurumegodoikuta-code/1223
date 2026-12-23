@@ -62,6 +62,7 @@ import com.fieldsurvey.s5.transport.S5Transport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -85,6 +86,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private lateinit var ftConnectTransport: FtConnectTransport
     private var activeTransport: S5Transport? = null
     private var connectJob: Job? = null
+    private var disconnectJob: Job? = null
     private var rxCollectorJob: Job? = null
     private var lostCollectorJob: Job? = null
     private var txWorkerJob: Job? = null
@@ -946,9 +948,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
         @JavascriptInterface
         fun connectBluetooth(address: String) {
-            connectJob?.cancel()
+            val prevConnect = connectJob
+            val prevDisconnect = disconnectJob
+            prevConnect?.cancel()
             connectJob = lifecycleScope.launch {
                 try {
+                    prevDisconnect?.join()
+                    prevConnect?.join()
                     rxCollectorJob?.cancel()
                     lostCollectorJob?.cancel()
                     activeTransport = null
@@ -997,6 +1003,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             }
                         }
                     }
+                } catch (te: TimeoutCancellationException) {
+                    val msg = JSONObject.quote(te.message ?: "Bluetooth接続がタイムアウトしました")
+                    evalJs("window.__onAndroidS5Error && window.__onAndroidS5Error($msg)")
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (err: Exception) {
@@ -1024,9 +1033,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
         @JavascriptInterface
         fun connectFtConnectBluetooth(address: String, deviceType: Int) {
-            connectJob?.cancel()
+            val prevConnect = connectJob
+            val prevDisconnect = disconnectJob
+            prevConnect?.cancel()
             connectJob = lifecycleScope.launch {
                 try {
+                    prevDisconnect?.join()
+                    prevConnect?.join()
                     rxCollectorJob?.cancel()
                     lostCollectorJob?.cancel()
                     activeTransport = null
@@ -1042,6 +1055,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     }
                     val labelQuoted = JSONObject.quote(label)
                     evalJs("window.__onAndroidS5Connected && window.__onAndroidS5Connected('android_ftconnect', $labelQuoted)")
+                } catch (te: TimeoutCancellationException) {
+                    val msg = JSONObject.quote(te.message ?: "FTConnect BT接続がタイムアウトしました")
+                    evalJs("window.__onAndroidS5Error && window.__onAndroidS5Error($msg)")
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (err: Exception) {
@@ -1407,9 +1423,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
         @JavascriptInterface
         fun disconnect() {
-            connectJob?.cancel()
+            val prevConnect = connectJob
+            val prevDisconnect = disconnectJob
+            prevConnect?.cancel()
             connectJob = null
-            lifecycleScope.launch {
+            disconnectJob = lifecycleScope.launch {
+                prevConnect?.join()
+                prevDisconnect?.join()
                 rxCollectorJob?.cancel()
                 lostCollectorJob?.cancel()
                 txWorkerJob?.cancel()

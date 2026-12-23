@@ -1309,11 +1309,11 @@ export class TrimbleS5Driver {
     } else {
       this.hwLockTrueStreak = 0;
       if (!this.telemetry.prismLocked) {
-        this.hwLockFalseStreak = 2;
+        this.hwLockFalseStreak = 3;
         return;
       }
       this.hwLockFalseStreak += 1;
-      if (this.hwLockFalseStreak >= 2) {
+      if (this.hwLockFalseStreak >= 3) {
         this.telemetry.prismLocked = false;
       }
     }
@@ -1507,7 +1507,7 @@ export class TrimbleS5Driver {
       throw new Error('FTConnectアプリ (jp.co.fukuicompu.ftconnect) がインストールされていません');
     }
     this.lastReconnectTarget = {kind: 'android_ftconnect', address, deviceType};
-    await this.disconnectInternal(true);
+    await this.disconnectInternal(true, true);
     this.connectedBtAddress = address.toUpperCase();
     this.ftConnectDeviceType = deviceType;
     return this.connectViaAndroidBridge('android_ftconnect', () =>
@@ -2111,7 +2111,10 @@ export class TrimbleS5Driver {
     await this.disconnectInternal(false);
   }
 
-  private async disconnectInternal(preserveReconnectTarget: boolean): Promise<void> {
+  private async disconnectInternal(
+    preserveReconnectTarget: boolean,
+    skipNativeDisconnect = false
+  ): Promise<void> {
     if (!preserveReconnectTarget) {
       this.lastReconnectTarget = null;
     }
@@ -2156,8 +2159,8 @@ export class TrimbleS5Driver {
       }
     }
     if (
-      this.mode === 'android_bt' ||
-      this.mode === 'android_ftconnect'
+      !skipNativeDisconnect &&
+      (this.mode === 'android_bt' || this.mode === 'android_ftconnect')
     ) {
       getAndroidBridge()?.disconnect();
     }
@@ -3857,26 +3860,35 @@ export class TrimbleS5Driver {
     );
     this.emitTelemetry();
 
-    // Always force-sync hardware auto-tracking ON when starting 連続
-    // (even if a prior single-shot 観測 turned it off or local state drifted).
-    if (!isNonPrism && this.telemetry.targetKind !== 'sheet') {
-      let trkOk = await this.setTrackingMode(desiredTrackingMode, true);
-      if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) return;
-      if (!trkOk) {
-        await new Promise((r) => setTimeout(r, 250));
+    const requirePrismLock = !isNonPrism && this.telemetry.targetKind !== 'sheet';
+    const wasAlreadyLocked =
+      requirePrismLock &&
+      this.telemetry.prismLocked &&
+      prevTrackingMode !== 'MANUAL';
+
+    // Sync hardware auto-tracking ON when starting 連続 only if not already locked in Autolock/Finelock.
+    // Sending SET_LOCK_MODE(10244) while already locked can momentarily drop hardware lock on S5
+    // and trigger an unwanted re-search.
+    if (requirePrismLock) {
+      if (!wasAlreadyLocked) {
+        let trkOk = await this.setTrackingMode(desiredTrackingMode, true);
         if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) return;
-        trkOk = await this.setTrackingMode(desiredTrackingMode, true);
-        if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) return;
+        if (!trkOk) {
+          await new Promise((r) => setTimeout(r, 250));
+          if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) return;
+          trkOk = await this.setTrackingMode(desiredTrackingMode, true);
+          if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) return;
+        }
       }
       this.trackingExplicitByUser = true;
       this.manualUnlockGraceUntil = 0;
     }
 
-    // Catch the prism ONCE before starting continuous tracking if currently unlocked
-    const requirePrismLock = !isNonPrism && this.telemetry.targetKind !== 'sheet';
-    let sawLockInContinuous = requirePrismLock && this.telemetry.prismLocked;
+    // Catch the prism ONCE before starting continuous tracking only if it was NOT already locked
+    let sawLockInContinuous = wasAlreadyLocked || (requirePrismLock && this.telemetry.prismLocked);
     if (
       requirePrismLock &&
+      !wasAlreadyLocked &&
       this.telemetry.trackingMode !== 'MANUAL' &&
       !this.telemetry.prismLocked
     ) {
@@ -3929,13 +3941,26 @@ export class TrimbleS5Driver {
 
     while (this.continuousTrkActive && myToken === this.continuousTrkToken) {
       if (requirePrismLock) {
-        if (this.telemetry.prismLocked) {
-          sawLockInContinuous = true;
+        const nowLoop = Date.now();
+        const hasRecentLiveSd =
+          this.continuousTrkLastStreamSdAt >= trkLoopStartAt &&
+          nowLoop - this.continuousTrkLastStreamSdAt < 2500;
+        if (
+          this.telemetry.prismLocked ||
+          hasRecentLiveSd ||
+          this.telemetry.isSlewing ||
+          this.slewLoopActive ||
+          this.telemetry.isSearching ||
+          this.telemetry.isMeasuring
+        ) {
+          if (this.telemetry.prismLocked || hasRecentLiveSd) {
+            sawLockInContinuous = true;
+          }
           prismLostSinceAt = 0;
-        } else if (sawLockInContinuous && !this.telemetry.isSlewing && !this.slewLoopActive && !this.telemetry.isSearching) {
+        } else if (sawLockInContinuous) {
           if (prismLostSinceAt === 0) {
-            prismLostSinceAt = Date.now();
-          } else if (Date.now() - prismLostSinceAt >= 1500) {
+            prismLostSinceAt = nowLoop;
+          } else if (nowLoop - prismLostSinceAt >= 3500) {
             const lostMsg = 'プリズムを見失ったため連続測距を停止しました';
             this.telemetry.lastMeasureError = lostMsg;
             this.telemetry.lastWarning = lostMsg;
@@ -4050,8 +4075,13 @@ export class TrimbleS5Driver {
 
       const shot = await this.measureSingle();
       if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) break;
-      if (requirePrismLock && !this.telemetry.prismLocked && sawLockInContinuous) {
-        if (prismLostSinceAt === 0) prismLostSinceAt = Date.now();
+      if (requirePrismLock) {
+        if (!shot.lastMeasureError && Number.isFinite(shot.sd) && shot.sd > 0.001) {
+          sawLockInContinuous = true;
+          prismLostSinceAt = 0;
+        } else if (!this.telemetry.prismLocked && sawLockInContinuous && shot.lastMeasureError) {
+          if (prismLostSinceAt === 0) prismLostSinceAt = Date.now();
+        }
       }
       onShot?.(shot);
       const pauseMs =
