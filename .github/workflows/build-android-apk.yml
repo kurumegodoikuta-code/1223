@@ -1,0 +1,150 @@
+name: Build Android APK (No Android Studio)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Build latest Web UI bundle for Android WebView
+        run: |
+          npm install --legacy-peer-deps
+          npm run build
+          rm -rf android/app/src/main/assets/web
+          mkdir -p android/app/src/main/assets/web
+          cp -r dist/. android/app/src/main/assets/web/
+          # Exclude large reference PDFs/TXT dumps so APK stays lightweight and fast to install
+          rm -f android/app/src/main/assets/web/assets/aistudio/*.pdf android/app/src/main/assets/web/assets/aistudio/*.txt
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.9'
+          cache-provider: 'basic'
+
+      - name: Configure Android signing keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          STORE_PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
+          KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > android/app/ci-release.keystore
+            if [ ! -s android/app/ci-release.keystore ]; then
+              echo "ERROR: Decoded ci-release.keystore is empty." >&2
+              exit 1
+            fi
+            keytool -list -keystore android/app/ci-release.keystore -storepass "$STORE_PASS" -alias "$KEY_ALIAS" > /dev/null
+            echo "ANDROID_KEYSTORE_PATH=ci-release.keystore" >> "$GITHUB_ENV"
+            echo "Using repository secret keystore for consistent APK upgrades."
+          elif [ -f android/app/debug.keystore ]; then
+            echo "Using committed shared debug.keystore for consistent APK upgrades."
+            keytool -list -keystore android/app/debug.keystore -storepass android -alias androiddebugkey
+          elif [ -f android/app/debug.keystore.b64 ]; then
+            echo "Decoding committed debug.keystore.b64 for consistent APK upgrades..."
+            tr -d '[:space:]' < android/app/debug.keystore.b64 | base64 -d > android/app/debug.keystore
+            if [ ! -s android/app/debug.keystore ]; then
+              echo "ERROR: Decoded debug.keystore is empty." >&2
+              exit 1
+            fi
+            keytool -list -keystore android/app/debug.keystore -storepass android -alias androiddebugkey
+          else
+            echo "::warning title=No persistent keystore found::android/app/debug.keystore is missing and ANDROID_KEYSTORE_BASE64 is not set. An ephemeral key will be generated, which prevents updating previously installed APKs."
+            keytool -genkeypair -v \
+              -keystore android/app/debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=S5 FieldSurvey,O=FieldSurvey,C=JP"
+          fi
+
+      - name: Build Debug APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK alignment, signature, and metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          ZIPALIGN=$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name zipalign 2>/dev/null | sort -V | tail -n 1 || true)
+          APKSIGNER=$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          AAPT2=$(find "$SDK_ROOT/build-tools" -maxdepth 2 -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+
+          if [ ! -s "$APK_PATH" ]; then
+            echo "ERROR: Built APK not found or empty: $APK_PATH" >&2
+            exit 1
+          fi
+
+          if [ -n "$ZIPALIGN" ]; then
+            "$ZIPALIGN" -c 4 "$APK_PATH"
+          fi
+
+          if [ -n "$APKSIGNER" ]; then
+            VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")
+            echo "$VERIFY_OUT"
+          else
+            VERIFY_OUT="(apksigner not found)"
+          fi
+
+          PKG_INFO=""
+          if [ -n "$AAPT2" ]; then
+            PKG_INFO=$("$AAPT2" dump badging "$APK_PATH" | head -n 5 || true)
+            echo "$PKG_INFO"
+          fi
+
+          {
+            echo "### S5 FieldSurvey APK Build Info"
+            echo '```'
+            echo "$PKG_INFO"
+            echo "$VERIFY_OUT" | grep -E "Verifies|Verified using|Signer #1 certificate (DN|SHA-256)" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary keystore
+        if: always()
+        run: rm -f android/app/ci-release.keystore
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: S5FieldSurvey-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
