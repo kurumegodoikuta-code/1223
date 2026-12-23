@@ -507,6 +507,7 @@ export class TrimbleS5Driver {
   private s5ResponseCount = 0;
   private slewLoopToken = 0;
   private slewLoopActive = false;
+  private stepJogInFlight = false;
   private simSlewResolve: ((ok: boolean) => void) | null = null;
   private handshakeSeq = 0;
   private connectedBtAddress: string | null = null;
@@ -907,12 +908,13 @@ export class TrimbleS5Driver {
       !mon.speedBumped &&
       mon.speedVal === 0 &&
       hasFreshMonitoringSinceStart &&
-      now - mon.startedAt >= 750
+      now - mon.startedAt >= 650 &&
+      !this.ftJoystickConfig.calibrated
     ) {
       mon.speedBumped = true;
       mon.speedVal = 1;
       mon.lastResendAt = now;
-      if (!this.ftJoystickConfig.calibrated && this.ftJoystickConfig.speedLevels[0] === 0) {
+      if (this.ftJoystickConfig.speedLevels[0] === 0) {
         this.saveFtJoystickConfig({
           ...this.ftJoystickConfig,
           speedLevels: [1, 2, 3],
@@ -923,12 +925,25 @@ export class TrimbleS5Driver {
       return;
     }
 
+    // Retry initial joystick command if the first packet was dropped right after stop/step slew
+    if (
+      !mon.hasMoved &&
+      now - mon.startedAt >= 650 &&
+      now - mon.lastResendAt >= 650
+    ) {
+      mon.lastResendAt = now;
+      bridge?.ftConnectJoystick?.(mon.sentCode, mon.speedVal);
+      return;
+    }
+
     // Keep continuous rotation alive if FTConnect finished a timed burst while the user is still holding
+    const monAllowsKeepAlive =
+      this.lastFtMonitoringAt > mon.lastMoveAt + 300 || now - this.lastFtMonitoringAt >= 900;
     if (
       mon.hasMoved &&
-      hasFreshMonitoringSinceStop &&
-      now - mon.lastMoveAt >= 480 &&
-      now - mon.lastResendAt >= 520
+      monAllowsKeepAlive &&
+      now - mon.lastMoveAt >= 420 &&
+      now - mon.lastResendAt >= 500
     ) {
       mon.lastResendAt = now;
       bridge?.ftConnectJoystick?.(mon.sentCode, mon.speedVal);
@@ -1962,7 +1977,7 @@ export class TrimbleS5Driver {
           getAndroidBridge()?.disconnect();
           reject(new Error('接続がタイムアウトしました (相手機器の電源・距離・ペアリング・通信方式を確認してください)'));
         }
-      }, 75000);
+      }, 22000);
 
       this.pendingAndroidConnectCancel = () => {
         if (!settled) {
@@ -3936,7 +3951,10 @@ export class TrimbleS5Driver {
 
     let trkLoopStartAt = Date.now();
     let waitedForInitialStream = false;
+    let sawValid10556Stream = false;
     let lastTrkRestartAttemptAt = trkLoopStartAt;
+    let lastSuccessfulShotAt = 0;
+    let trkStreamMissCount = 0;
     let prismLostSinceAt = 0;
 
     while (this.continuousTrkActive && myToken === this.continuousTrkToken) {
@@ -3944,23 +3962,32 @@ export class TrimbleS5Driver {
         const nowLoop = Date.now();
         const hasRecentLiveSd =
           this.continuousTrkLastStreamSdAt >= trkLoopStartAt &&
-          nowLoop - this.continuousTrkLastStreamSdAt < 2500;
+          nowLoop - this.continuousTrkLastStreamSdAt < 4500;
+        const hasRecentShot =
+          lastSuccessfulShotAt > 0 && nowLoop - lastSuccessfulShotAt < 6500;
+        if (hasRecentLiveSd) {
+          sawValid10556Stream = true;
+        }
         if (
           this.telemetry.prismLocked ||
           hasRecentLiveSd ||
+          hasRecentShot ||
           this.telemetry.isSlewing ||
           this.slewLoopActive ||
           this.telemetry.isSearching ||
           this.telemetry.isMeasuring
         ) {
-          if (this.telemetry.prismLocked || hasRecentLiveSd) {
+          if (this.telemetry.prismLocked || hasRecentLiveSd || hasRecentShot) {
             sawLockInContinuous = true;
           }
           prismLostSinceAt = 0;
         } else if (sawLockInContinuous) {
+          const hasLiveUnlockEvidence =
+            nowLoop - this.lastFtMonitoringAt < 4500 ||
+            (sawValid10556Stream && nowLoop - this.continuousTrkLastStreamSdAt >= 7000);
           if (prismLostSinceAt === 0) {
             prismLostSinceAt = nowLoop;
-          } else if (nowLoop - prismLostSinceAt >= 3500) {
+          } else if (hasLiveUnlockEvidence && nowLoop - prismLostSinceAt >= 7000) {
             const lostMsg = 'プリズムを見失ったため連続測距を停止しました';
             this.telemetry.lastMeasureError = lostMsg;
             this.telemetry.lastWarning = lostMsg;
@@ -3991,8 +4018,15 @@ export class TrimbleS5Driver {
           }
           if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) break;
           if (this.continuousTrkLastStreamSdAt < trkLoopStartAt) {
+            trkStreamMissCount += 1;
             this.continuousTrkStreamStale = true;
             this.continuousTrkForceDirectObserve = true;
+            this.log(
+              'SYS',
+              `10556 SD未配信 (${trkStreamMissCount}回目) -> 通常測距(10500)+角度監視へ切替`
+            );
+          } else {
+            sawValid10556Stream = true;
           }
         }
         if (!this.continuousTrkStreamStale) {
@@ -4003,20 +4037,20 @@ export class TrimbleS5Driver {
           );
           const streamSilent =
             this.continuousTrkLastStreamSdAt < trkLoopStartAt ||
-            now - this.continuousTrkLastStreamSdAt >= 4500;
+            now - this.continuousTrkLastStreamSdAt >= 6500;
           const streamAngleSilent =
-            latestAngleAt < trkLoopStartAt || now - latestAngleAt >= 4500;
+            latestAngleAt < trkLoopStartAt || now - latestAngleAt >= 6500;
           const angleMovedSinceSdChange =
             (Number.isFinite(this.continuousTrkLastStreamHa) &&
               Math.abs(signedAngleDiffRad(this.telemetry.haRad, this.continuousTrkLastStreamHa)) >
-                degToRad(1.0)) ||
+                degToRad(1.5)) ||
             (Number.isFinite(this.continuousTrkLastStreamVa) &&
               Math.abs(signedAngleDiffRad(this.telemetry.vaRad, this.continuousTrkLastStreamVa)) >
-                degToRad(1.0));
+                degToRad(1.5));
           const sdFrozenWhileMoving =
             angleMovedSinceSdChange &&
             this.continuousTrkLastStreamChangedAt >= trkLoopStartAt &&
-            now - this.continuousTrkLastStreamChangedAt >= 4500;
+            now - this.continuousTrkLastStreamChangedAt >= 7000;
           if (!streamSilent && !streamAngleSilent && !sdFrozenWhileMoving) {
             await new Promise((r) => setTimeout(r, 120));
             continue;
@@ -4026,19 +4060,23 @@ export class TrimbleS5Driver {
         }
       } else if (this.mode === 'android_ftconnect' && this.continuousTrkStreamStale) {
         // If 10556 has resumed on its own, stay on it immediately
-        if (Date.now() - this.continuousTrkLastStreamSdAt < 2000) {
+        if (Date.now() - this.continuousTrkLastStreamSdAt < 2500) {
           this.continuousTrkStreamStale = false;
           this.continuousTrkForceDirectObserve = false;
+          sawValid10556Stream = true;
           ftTrackingStarted = true;
           await new Promise((r) => setTimeout(r, 120));
           continue;
         }
-        // Periodically try restarting 10550 if direct 10500 is stalling on Trimble S5
+        // Only retry 10550 if this unit actually streamed 10556 SD before;
+        // otherwise stay smoothly on continuous 10500 + live 10810 angles without periodic stalls.
         const bridge = getAndroidBridge();
         if (
+          sawValid10556Stream &&
+          trkStreamMissCount < 2 &&
           bridge?.ftConnectStartTrackingRpc &&
           this.ftConnectConnected &&
-          Date.now() - lastTrkRestartAttemptAt >= 12000
+          Date.now() - lastTrkRestartAttemptAt >= 25000
         ) {
           lastTrkRestartAttemptAt = Date.now();
           try {
@@ -4077,11 +4115,21 @@ export class TrimbleS5Driver {
       if (!this.continuousTrkActive || myToken !== this.continuousTrkToken) break;
       if (requirePrismLock) {
         if (!shot.lastMeasureError && Number.isFinite(shot.sd) && shot.sd > 0.001) {
+          lastSuccessfulShotAt = Date.now();
           sawLockInContinuous = true;
           prismLostSinceAt = 0;
-        } else if (!this.telemetry.prismLocked && sawLockInContinuous && shot.lastMeasureError) {
+        } else if (
+          !this.telemetry.prismLocked &&
+          sawLockInContinuous &&
+          shot.lastMeasureError &&
+          /lock|prism|target|lost|no\s*target|not\s*found|捕捉|プリズム|ロック|未検出/i.test(
+            shot.lastMeasureError
+          )
+        ) {
           if (prismLostSinceAt === 0) prismLostSinceAt = Date.now();
         }
+      } else if (!shot.lastMeasureError && Number.isFinite(shot.sd) && shot.sd > 0.001) {
+        lastSuccessfulShotAt = Date.now();
       }
       onShot?.(shot);
       const pauseMs =
@@ -4089,7 +4137,7 @@ export class TrimbleS5Driver {
           ? 240
           : this.mode === 'android_ftconnect' && this.continuousTrkForceDirectObserve
           ? shot.lastMeasureError
-            ? 500
+            ? 550
             : 450
           : shot.lastMeasureError
           ? 250
@@ -4372,7 +4420,7 @@ export class TrimbleS5Driver {
       }, 500);
       this.jogWatchdogTimer = window.setTimeout(() => {
         this.stopJog().catch(() => {});
-      }, 15000);
+      }, 30000);
       this.emitTelemetry();
       return;
     }
@@ -4494,6 +4542,11 @@ export class TrimbleS5Driver {
         this.emitTelemetry();
         return;
       }
+      if (this.stepJogInFlight) {
+        this.log('SYS', 'ステップ旋回実行中のため連続押下をスキップしました');
+        return;
+      }
+      this.stepJogInFlight = true;
       this.jogHoldWanted = false;
       this.activeFtJogMonitor = null;
       this.cancelActiveSlew();
@@ -4566,6 +4619,7 @@ export class TrimbleS5Driver {
           this.log('SYS', `FTConnect旋回エラー: ${msg}`);
         }
       } finally {
+        this.stepJogInFlight = false;
         if (myToken === this.slewLoopToken) {
           this.telemetry.isSlewing = false;
           this.emitTelemetry();
@@ -5624,7 +5678,7 @@ export class TrimbleS5Driver {
         }
       }
 
-      const observeRpcTimeoutMs = this.telemetry.edmMode === 'DR' ? 42000 : 38000;
+      const observeRpcTimeoutMs = this.telemetry.edmMode === 'DR' ? 36000 : 32000;
       const shouldAutolockPrism =
         this.telemetry.edmMode !== 'DR' &&
         this.telemetry.trackingMode !== 'MANUAL' &&
@@ -5740,27 +5794,27 @@ export class TrimbleS5Driver {
         // or when monitoring hasn't refreshed prismLocked yet) instead of forcing a pre-shot 15deg search.
         let shot = await runFtObserveOnce();
 
-        // If already locked and a transient busy/timeout occurred without explicit prism loss, retry direct observe once
+        // If already locked and a quick transient busy error occurred (not a full native 10500/10556 timeout), retry once
         if (
           !shot.ok &&
           !shot.aborted &&
           !shot.isTilt &&
           wasLockedAtStart &&
           this.telemetry.prismLocked &&
-          !/lock|prism|target|lost|no\s*target|not\s*found|捕捉|プリズム|ロック|未検出/i.test(shot.errMsg)
+          /busy|ビジー/i.test(shot.errMsg) &&
+          !/10500\/10556|タイムアウト|timeout/i.test(shot.errMsg)
         ) {
-          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => setTimeout(r, 100));
           if (myToken !== this.measureAbortedToken) {
             shot = await runFtObserveOnce();
           }
         }
 
-        const lockLostInShot =
-          !wasLockedAtStart ||
-          !this.telemetry.prismLocked ||
-          /lock|prism|target|lost|no\s*target|not\s*found|捕捉|プリズム|ロック|未検出|取得できません/i.test(
+        const explicitLockLossMsg =
+          /lock|prism|target|lost|no\s*target|not\s*found|捕捉|プリズム|ロック|未検出/i.test(
             shot.errMsg
           );
+        const lockLostInShot = !wasLockedAtStart || !this.telemetry.prismLocked || explicitLockLossMsg;
 
         // Fall back to search + observe retry only for single-shot observations.
         // During continuous TRK mode, stop when prism lock is lost instead of re-searching unexpectedly.

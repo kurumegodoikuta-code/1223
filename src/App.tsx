@@ -1792,9 +1792,18 @@ export default function App() {
       reconnectInFlightRef.current = true;
       setConnectionState('connecting');
       setConnectionError('自動再接続中...');
-      showConnectionBanner('info', 'TS通信が切断されました', '自動再接続を試みています...');
+      triggerConnectionFeedback(
+        settingsRef.current.sound,
+        'disconnected',
+        'TSとの接続が切れました。再接続します'
+      );
+      showConnectionBanner(
+        'error',
+        'TS接続が切断されました',
+        '自動再接続を試みています...'
+      );
       try {
-        for (const delayMs of [1500, 3000]) {
+        for (const delayMs of [1500]) {
           await waitMs(delayMs);
           if (cancelledReconnect || !driver.hasReconnectTarget()) return;
           const ok = await driver.attemptReconnect();
@@ -1814,8 +1823,7 @@ export default function App() {
         if (cancelledReconnect) return;
         setConnectionState('error');
         setConnectionError(reason);
-        triggerConnectionFeedback(settingsRef.current.sound, 'disconnected', 'TSとの接続が切れました');
-        showConnectionBanner('error', 'TS接続が切断されました', reason);
+        showConnectionBanner('error', 'TS接続が切断されました', `${reason}（再接続に失敗しました）`);
       } finally {
         reconnectInFlightRef.current = false;
       }

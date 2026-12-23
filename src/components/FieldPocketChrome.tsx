@@ -688,7 +688,7 @@ interface FieldPocketHardwareBarProps {
   onCancelSearch?: () => void;
   onReleaseTracking?: () => Promise<boolean | void> | void;
   onChangeFace: () => void;
-  onJogServo: (dHaDeg: number, dVaDeg: number) => void;
+  onJogServo: (dHaDeg: number, dVaDeg: number) => Promise<void> | void;
   onStartJog?: (haDegPerSec: number, vaDegPerSec: number, speedLevelOverride?: 1 | 2 | 3) => void;
   onStopServo?: () => void;
   onTurnToAngles: (haRad: number, vaRad: number) => Promise<void> | void;
@@ -855,6 +855,9 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
   const activePointerIdRef = useRef<number | null>(null);
   const endWedgeHoldRef = useRef<(pointerId?: number) => void>(() => {});
   const tapReleaseTimerRef = useRef<number | null>(null);
+  const stepSlewBusyRef = useRef(false);
+  const stepSlewTimerRef = useRef<number | null>(null);
+  const [stepSlewBusy, setStepSlewBusy] = useState(false);
   const [ftCalibRunning, setFtCalibRunning] = useState(false);
   const [ftCalibMsg, setFtCalibMsg] = useState<string | null>(null);
   const ftCalibTimerRef = useRef<number | null>(null);
@@ -1036,13 +1039,48 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
   const STEP_ANGLE_PRESETS = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 45, 90] as const;
   const fmtStepDeg = (v: number) =>
     Number.isInteger(v) ? String(v) : Number(v.toFixed(2)).toString();
-  const handleStepTurn = (dir: 'up' | 'down' | 'left' | 'right') => {
+  useEffect(() => {
+    return () => {
+      if (stepSlewTimerRef.current !== null) {
+        window.clearTimeout(stepSlewTimerRef.current);
+        stepSlewTimerRef.current = null;
+      }
+      stepSlewBusyRef.current = false;
+    };
+  }, []);
+
+  const handleStepTurn = async (dir: 'up' | 'down' | 'left' | 'right') => {
+    if (stepSlewBusyRef.current || telemetry.isSlewing) return;
+    stepSlewBusyRef.current = true;
+    setStepSlewBusy(true);
+    const startedAt = Date.now();
     onUiClick?.();
     const rawHa = dir === 'right' ? stepHaDeg : dir === 'left' ? -stepHaDeg : 0;
     const rawVa = dir === 'down' ? stepVaDeg : dir === 'up' ? -stepVaDeg : 0;
     const effHa = slewPerspective === 'mirror' ? -rawHa : rawHa;
     const effVa = invertVa ? -rawVa : rawVa;
-    onJogServo(effHa, effVa);
+    try {
+      await Promise.resolve(onJogServo(effHa, effVa));
+    } catch {
+      // errors surfaced via telemetry.lastWarning
+    } finally {
+      const elapsed = Date.now() - startedAt;
+      const remain = Math.max(0, 600 - elapsed);
+      if (stepSlewTimerRef.current !== null) {
+        window.clearTimeout(stepSlewTimerRef.current);
+      }
+      if (remain > 0) {
+        stepSlewTimerRef.current = window.setTimeout(() => {
+          stepSlewTimerRef.current = null;
+          stepSlewBusyRef.current = false;
+          setStepSlewBusy(false);
+        }, remain);
+      } else {
+        stepSlewTimerRef.current = null;
+        stepSlewBusyRef.current = false;
+        setStepSlewBusy(false);
+      }
+    }
   };
   const selectedTargetLabel = formatTargetShortLabel(selectedPrism);
   const edmShortName =
@@ -2614,9 +2652,14 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                 <button
                   type="button"
                   aria-label={`左へ${fmtStepDeg(stepHaDeg)}度旋回`}
+                  aria-disabled={stepSlewBusy || telemetry.isSlewing}
                   onPointerDown={(e) => e.stopPropagation()}
-                  onClick={() => handleStepTurn('left')}
-                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                  onClick={() => void handleStepTurn('left')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 touch-manipulation select-none transition-all focus-visible:outline-none ${
+                    stepSlewBusy
+                      ? 'opacity-65 cursor-default'
+                      : 'cursor-pointer active:scale-95'
+                  } ${
                     isTabletRemote
                       ? 'top-1 left-0 w-[104px] h-[66px]'
                       : 'top-0 -left-1 w-[74px] h-[48px]'
@@ -2650,9 +2693,14 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                 <button
                   type="button"
                   aria-label={`上へ${fmtStepDeg(stepVaDeg)}度旋回`}
+                  aria-disabled={stepSlewBusy || telemetry.isSlewing}
                   onPointerDown={(e) => e.stopPropagation()}
-                  onClick={() => handleStepTurn('up')}
-                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                  onClick={() => void handleStepTurn('up')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 touch-manipulation select-none transition-all focus-visible:outline-none ${
+                    stepSlewBusy
+                      ? 'opacity-65 cursor-default'
+                      : 'cursor-pointer active:scale-95'
+                  } ${
                     isTabletRemote
                       ? 'top-0 right-1 w-[78px] h-[88px]'
                       : '-top-1 -right-1 w-[56px] h-[64px]'
@@ -2686,9 +2734,14 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                 <button
                   type="button"
                   aria-label={`下へ${fmtStepDeg(stepVaDeg)}度旋回`}
+                  aria-disabled={stepSlewBusy || telemetry.isSlewing}
                   onPointerDown={(e) => e.stopPropagation()}
-                  onClick={() => handleStepTurn('down')}
-                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                  onClick={() => void handleStepTurn('down')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 touch-manipulation select-none transition-all focus-visible:outline-none ${
+                    stepSlewBusy
+                      ? 'opacity-65 cursor-default'
+                      : 'cursor-pointer active:scale-95'
+                  } ${
                     isTabletRemote
                       ? 'bottom-0 left-1 w-[78px] h-[88px]'
                       : '-bottom-1 -left-1 w-[56px] h-[64px]'
@@ -2722,9 +2775,14 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                 <button
                   type="button"
                   aria-label={`右へ${fmtStepDeg(stepHaDeg)}度旋回`}
+                  aria-disabled={stepSlewBusy || telemetry.isSlewing}
                   onPointerDown={(e) => e.stopPropagation()}
-                  onClick={() => handleStepTurn('right')}
-                  className={`group absolute z-10 p-0 bg-transparent border-0 cursor-pointer touch-manipulation select-none active:scale-95 transition-transform focus-visible:outline-none ${
+                  onClick={() => void handleStepTurn('right')}
+                  className={`group absolute z-10 p-0 bg-transparent border-0 touch-manipulation select-none transition-all focus-visible:outline-none ${
+                    stepSlewBusy
+                      ? 'opacity-65 cursor-default'
+                      : 'cursor-pointer active:scale-95'
+                  } ${
                     isTabletRemote
                       ? 'bottom-1 right-0 w-[104px] h-[66px]'
                       : 'bottom-0 -right-1 w-[74px] h-[48px]'
@@ -2839,6 +2897,7 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                         className="cursor-pointer hover:opacity-95 touch-none select-none"
                         onPointerDown={(e) => {
                           e.preventDefault();
+                          e.stopPropagation();
                           try {
                             e.currentTarget.setPointerCapture?.(e.pointerId);
                           } catch {
@@ -2867,6 +2926,7 @@ export const FieldPocketHardwareBar: React.FC<FieldPocketHardwareBarProps> = ({
                         className="cursor-pointer hover:opacity-95 touch-none select-none"
                         onPointerDown={(e) => {
                           e.preventDefault();
+                          e.stopPropagation();
                           try {
                             e.currentTarget.setPointerCapture?.(e.pointerId);
                           } catch {
