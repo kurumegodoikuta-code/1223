@@ -1207,8 +1207,8 @@ class FtConnectTransport(
 
         // 3. Wait after LINKDOWN or disconnect(10101) so FTConnect finishes releasing the old RFCOMM socket
         val nowBeforeConn = System.currentTimeMillis()
-        val waitLinkDown = if (lastLinkDownAtMs > 0L) (2500L - (nowBeforeConn - lastLinkDownAtMs)).coerceAtLeast(0L) else 0L
-        val waitDisconnect = if (lastDisconnectAtMs > 0L) (1500L - (nowBeforeConn - lastDisconnectAtMs)).coerceAtLeast(0L) else 0L
+        val waitLinkDown = if (lastLinkDownAtMs > 0L) (4500L - (nowBeforeConn - lastLinkDownAtMs)).coerceAtLeast(0L) else 0L
+        val waitDisconnect = if (lastDisconnectAtMs > 0L) (2000L - (nowBeforeConn - lastDisconnectAtMs)).coerceAtLeast(0L) else 0L
         val waitMs = maxOf(waitLinkDown, waitDisconnect)
         if (waitMs > 0L) {
             delay(waitMs)
@@ -1544,7 +1544,6 @@ class FtConnectTransport(
     suspend fun stopTrackingSession(): JSONObject = opMutex.withLock {
         val hadTrk = isTrackingRpcStarted || isTrackingSessionActive
         isTrackingSessionActive = false
-        isTrackingRpcStarted = false
         clearCachedTrackingSample()
         if (hadTrk && isConnected) {
             val stopOk = runCatching {
@@ -1552,8 +1551,11 @@ class FtConnectTransport(
                 true
             }.getOrDefault(false)
             if (stopOk) {
+                isTrackingRpcStarted = false
                 kotlinx.coroutines.delay(180)
             }
+        } else {
+            isTrackingRpcStarted = false
         }
         if (isConnected) {
             runCatching { requestRaw(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 500) }
@@ -1600,6 +1602,8 @@ class FtConnectTransport(
         if (appType == cachedTargetType) cachedWireTargetType else appTypeToWire(appType)
 
     private suspend fun setLockModeRaw(lockMode: Int): Boolean {
+        val wasLocked = lastKnownPrismLocked == true
+        val prevLock = cachedTargetLockMode
         val lockRes = runCatching {
             requestRawIpc(MSG_SET_LOCK_MODE, MSG_SET_LOCK_MODE_RESPONSE, Bundle().apply {
                 putInt("target_lock_mode", appLockToWire(lockMode))
@@ -1612,6 +1616,7 @@ class FtConnectTransport(
             "set_lock_mode_result",
             "result"
         ) ?: false
+        var usedSettingParam = false
         if (!ok) {
             val targetTypeForLock = if (lockMode != 0 && cachedTargetType == 1) 0 else cachedTargetType
             val wireTypeForLock = wireTypeFor(targetTypeForLock)
@@ -1631,6 +1636,7 @@ class FtConnectTransport(
             }.getOrNull()
             ok = readResultFlag(paramRes?.data, "set_parameter_result", "result") ?: false
             if (ok) {
+                usedSettingParam = true
                 cachedTargetType = targetTypeForLock
                 cachedWireTargetType = wireTypeForLock
                 cachedActiveTargetId = targetIdForLock
@@ -1638,7 +1644,30 @@ class FtConnectTransport(
             }
         }
         if (ok) {
-            val prevLock = cachedTargetLockMode
+            // When unlocking a prism that was actually locked in hardware, commit 10210(lock=0)
+            // because 10244 alone can leave Trimble S5 autolock latched until 10210 is sent.
+            if (lockMode == 0 && !usedSettingParam && (wasLocked || prevLock != 0)) {
+                val unlockId = if (cachedTargetType == 1) 0 else {
+                    if (cachedActiveTargetId > 0) cachedActiveTargetId else cachedPrismTargetId
+                }
+                val unlockRes = runCatching {
+                    sendSettingParamRaw(
+                        cachedTargetType,
+                        unlockId,
+                        cachedUseLaser,
+                        cachedGuideLight,
+                        0,
+                        cachedWireTargetType
+                    )
+                }.getOrNull()
+                val unlockOk = unlockRes?.let { readResultFlag(it, "set_parameter_result", "result") } ?: false
+                emitJsonEvent("ft_log") {
+                    put(
+                        "message",
+                        "IPC TX SET_SETTING_PARAM(unlock-commit) ok=$unlockOk wireType=$cachedWireTargetType id=$unlockId ${unlockRes?.let { summarizeBundle(it) } ?: "timeout"}"
+                    )
+                }
+            }
             cachedTargetLockMode = lockMode
             autolockConfirmed = lockMode != 0
             if (lockMode == 0) {
@@ -1892,8 +1921,8 @@ class FtConnectTransport(
             var angleCount = 0
             var sdSum = 0.0
             var sdCount = 0
-            val maxAngleSamples = 4
-            val avgWindowMs = 350L
+            val maxAngleSamples = 3
+            val avgWindowMs = 650L
 
             while (System.currentTimeMillis() < collectDeadline) {
                 if (observeEpoch.get() != myObserveEpoch) {
@@ -1980,11 +2009,6 @@ class FtConnectTransport(
                         isTrackingRpcStarted = false
                         kotlinx.coroutines.delay(180)
                     }
-                    if (cachedTargetLockMode != 0) {
-                        runCatching {
-                            requestRawIpc(MSG_PRISM_WORKINGMODE_FIX, MSG_PRISM_WORKINGMODE_FIX_RESPONSE, null, 1000)
-                        }
-                    }
                 }
             }
         }
@@ -2022,6 +2046,7 @@ class FtConnectTransport(
                 withDistance &&
                 fastRequested &&
                 cachedTargetType != 1 &&
+                cachedTargetLockMode != 0 &&
                 !isTrackingSessionActive &&
                 !fastTrackingUnsupported
 
@@ -2394,21 +2419,20 @@ class FtConnectTransport(
 
         // Wait for MSG_SEARCH_STATE (10305) when 10301 returns quickly as an async ACK
         val budgetLeft = (totalSearchDeadlineMs - System.currentTimeMillis()).coerceAtLeast(1500L)
-        val stateWaitMs = minOf(if (elapsed < 1000L) 16000L else 3000L, budgetLeft)
+        val stateWaitMs = minOf(if (elapsed < 1000L) 16000L else 1200L, budgetLeft)
         val waitStart = System.currentTimeMillis()
         var sawSearching = false
-        var sawTerminalFalse = false
+        var sawNotSearching = false
+        var sawExplicitLockFalse = false
         var sawFalseAtMs = 0L
         while (System.currentTimeMillis() - waitStart < stateWaitMs) {
             if (searchEpoch.get() != mySearchEpoch) {
-                return SearchAttemptResult(false, true, null, System.currentTimeMillis() - t0, sawTerminalFalse)
+                return SearchAttemptResult(false, true, null, System.currentTimeMillis() - t0, sawExplicitLockFalse || sawNotSearching)
             }
             val remainingWait = (stateWaitMs - (System.currentTimeMillis() - waitStart)).coerceAtLeast(1L)
-            // If a "false/unlocked" state arrives right at the beginning (<900ms), it often reflects
-            // initial "searching/not-locked-yet" state rather than search completion—keep waiting briefly.
-            val sliceMs = if (sawTerminalFalse && (sawFalseAtMs - t0 >= 900L)) {
+            val sliceMs = if (sawExplicitLockFalse && (sawFalseAtMs - t0 >= 900L)) {
                 minOf(remainingWait, 250L)
-            } else if (sawTerminalFalse) {
+            } else if (sawExplicitLockFalse) {
                 minOf(remainingWait, 1400L)
             } else {
                 remainingWait
@@ -2439,39 +2463,55 @@ class FtConnectTransport(
                     // Ignore initial NotSearching emitted immediately before Searching on Trimble S5
                     continue
                 }
-                sawTerminalFalse = true
-                sawFalseAtMs = System.currentTimeMillis()
+                sawNotSearching = true
+                if (stLocked == false) {
+                    sawExplicitLockFalse = true
+                    sawFalseAtMs = System.currentTimeMillis()
+                }
                 break
             }
             if (stLocked == false) {
-                sawTerminalFalse = true
+                sawExplicitLockFalse = true
                 sawFalseAtMs = System.currentTimeMillis()
             }
         }
 
         if (searchEpoch.get() != mySearchEpoch) {
-            return SearchAttemptResult(false, true, null, System.currentTimeMillis() - t0, sawTerminalFalse)
+            return SearchAttemptResult(false, true, null, System.currentTimeMillis() - t0, sawExplicitLockFalse || sawNotSearching)
         }
 
-        // If 10305 never reported NotSearching, resume monitoring briefly and read fresh 10810 auto_lock_state
-        if (!sawTerminalFalse && inlineLock == null) {
-            lastKnownPrismLocked = false
-            val lockDeferred = CompletableDeferred<Boolean>()
-            monitoringLockWaiter = lockDeferred
+        // 10301/10305 on Trimble S5 often omit auto_lock_state even when the prism WAS caught!
+        // Always resume monitoring briefly to read a fresh 10810 auto_lock_state when no explicit lock state arrived.
+        if (inlineLock == null && !sawExplicitLockFalse) {
+            val monStartMs = System.currentTimeMillis()
+            val monDeadlineMs = monStartMs + 3200L
             resumeMonitoringLocked()
-            val monWaitMs = (totalSearchDeadlineMs - System.currentTimeMillis()).coerceIn(850L, 1700L)
-            val monLocked = withTimeoutOrNull(monWaitMs) { lockDeferred.await() }
-            if (monitoringLockWaiter === lockDeferred) {
-                monitoringLockWaiter = null
+            var finalMonLocked: Boolean? = null
+            while (System.currentTimeMillis() < monDeadlineMs && searchEpoch.get() == mySearchEpoch) {
+                val rem = (monDeadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+                val lockDeferred = CompletableDeferred<Boolean>()
+                monitoringLockWaiter = lockDeferred
+                val got = withTimeoutOrNull(rem) { lockDeferred.await() }
+                if (monitoringLockWaiter === lockDeferred) {
+                    monitoringLockWaiter = null
+                }
+                if (got == null) break
+                finalMonLocked = got
+                if (got) break
+                // If an early false arrives right after search ends, wait briefly for a delayed auto_lock_state=true
+                if (System.currentTimeMillis() - monStartMs >= 1400L) break
             }
-            if (monLocked != null) {
-                lastKnownPrismLocked = monLocked
+            if (finalMonLocked != null) {
+                lastKnownPrismLocked = finalMonLocked
+                emitJsonEvent("ft_log") {
+                    put("message", "IPC SEARCH 完了後の10810ロック確認: locked=$finalMonLocked (${System.currentTimeMillis() - monStartMs}ms)")
+                }
                 return SearchAttemptResult(
-                    locked = monLocked,
+                    locked = finalMonLocked,
                     startOk = true,
                     error = null,
                     attemptElapsedMs = System.currentTimeMillis() - t0,
-                    sawTerminalFalse = !monLocked
+                    sawTerminalFalse = !finalMonLocked
                 )
             }
             return SearchAttemptResult(
@@ -2479,7 +2519,7 @@ class FtConnectTransport(
                 startOk = true,
                 error = null,
                 attemptElapsedMs = System.currentTimeMillis() - t0,
-                sawTerminalFalse = false
+                sawTerminalFalse = sawNotSearching
             )
         }
 
@@ -2488,19 +2528,26 @@ class FtConnectTransport(
             startOk = true,
             error = null,
             attemptElapsedMs = System.currentTimeMillis() - t0,
-            sawTerminalFalse = sawTerminalFalse
+            sawTerminalFalse = sawExplicitLockFalse || sawNotSearching
         )
     }
 
     private suspend fun pauseTrackingForConfigLocked(): Boolean {
-        val wasTracking = isTrackingSessionActive
-        if (!wasTracking) return false
+        val wasActiveSession = isTrackingSessionActive
+        val hadPendingRpc = isTrackingRpcStarted
+        if (!wasActiveSession && !hadPendingRpc) return false
         isTrackingSessionActive = false
-        isTrackingRpcStarted = false
         clearCachedTrackingSample()
-        runCatching { requestRawIpc(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 1200) }
+        val stopOk = runCatching {
+            requestRawIpc(MSG_TRACKING_STOP, MSG_TRACKING_STOP_RESPONSE, null, 2500)
+            true
+        }.getOrDefault(false)
+        if (stopOk) {
+            isTrackingRpcStarted = false
+            kotlinx.coroutines.delay(180)
+        }
         runCatching { requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 500) }
-        return true
+        return wasActiveSession
     }
 
     private suspend fun restoreTrackingAfterConfigLocked(wasTracking: Boolean) {
@@ -2620,10 +2667,10 @@ class FtConnectTransport(
                 chCloseSafe(stateCh)
                 monitoringLockWaiter = null
                 withContext(NonCancellable) {
-                    if (needStop || searchDispatched) {
-                        // 公式クライアント同様、サーチ終了/中断/タイムアウト時は 10350→(NotSearching待機)→10255 で確定する
+                    if (needStop || isSearchHardwareBusy || (searchDispatched && !lastKnownPrismLocked && !isMonitoringActive)) {
+                        // サーチ中断/タイムアウト/未確定時のみ 10350→(NotSearching待機)→10255 で確定する
                         pauseMonitoringLocked()
-                        withTimeoutOrNull(6500) { sendSearchStopAndFix(waitForIdle = needStop || isSearchHardwareBusy) }
+                        withTimeoutOrNull(7500) { sendSearchStopAndFix(waitForIdle = needStop || isSearchHardwareBusy) }
                     }
                     withTimeoutOrNull(2200) {
                         restoreTrackingAfterConfigLocked(wasTracking)
@@ -2643,10 +2690,10 @@ class FtConnectTransport(
         try {
             runCatching { requestRawIpc(MSG_SEARCH_STOP, MSG_SEARCH_STOP_RESPONSE, null, 1500) }
             if (idleWaiter != null && isSearchHardwareBusy) {
-                val waited = withTimeoutOrNull(2000L) { idleWaiter.await() }
+                val waited = withTimeoutOrNull(3500L) { idleWaiter.await() }
                 if (waited == null) {
                     emitJsonEvent("ft_log") {
-                        put("message", "IPC SEARCH_STOP 後の NotSearching 待機タイムアウト(2000ms)")
+                        put("message", "IPC SEARCH_STOP 後の NotSearching 待機タイムアウト(3500ms)")
                     }
                 }
                 isSearchHardwareBusy = false

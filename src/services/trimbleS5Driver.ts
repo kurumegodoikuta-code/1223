@@ -1545,8 +1545,23 @@ export class TrimbleS5Driver {
     this.isReconnecting = true;
     try {
       if (target.kind === 'android_ftconnect' && target.address) {
-        await this.connectAndroidFtConnect(target.address, target.deviceType ?? 2);
-        return true;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          if (this.lastReconnectTarget !== target) return false;
+          try {
+            await this.connectAndroidFtConnect(target.address, target.deviceType ?? 2);
+            return true;
+          } catch (err) {
+            if (attempt >= 2 || this.lastReconnectTarget !== target) {
+              throw err;
+            }
+            this.log(
+              'SYS',
+              `自動再接続1回目失敗 (${(err as Error).message}) -> 3.5秒後に再試行します`
+            );
+            await new Promise((r) => setTimeout(r, 3500));
+          }
+        }
+        return false;
       }
       if (target.kind === 'android_bt' && target.address) {
         await this.connectAndroidBluetooth(target.address);
@@ -5785,10 +5800,13 @@ export class TrimbleS5Driver {
           this.ftConnectSettingsSyncUntil,
           Date.now() + observeRpcTimeoutMs
         );
-        // FSTD (single-shot) and continuous TRK/FSTD use fast tracking read with angle averaging;
+        // FSTD (single-shot) uses fast tracking read with angle averaging ONLY when tracking is ON;
+        // when tracking is MANUAL (OFF), never fire 10550 so the prism is not unexpectedly caught.
         // STD always runs precision direct OBSERVE_VHSD(10500) with tracking paused.
         const isFastFtMode =
-          (this.telemetry.edmMode === 'FSTD' && this.telemetry.targetKind !== 'sheet') ||
+          (this.telemetry.edmMode === 'FSTD' &&
+            this.telemetry.targetKind !== 'sheet' &&
+            this.telemetry.trackingMode !== 'MANUAL') ||
           (this.continuousTrkActive &&
             !this.continuousTrkForceDirectObserve &&
             (this.telemetry.edmMode === 'FSTD' || this.telemetry.edmMode === 'TRK'));
