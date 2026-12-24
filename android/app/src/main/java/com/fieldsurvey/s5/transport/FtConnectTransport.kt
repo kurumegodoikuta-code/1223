@@ -775,6 +775,31 @@ class FtConnectTransport(
                 }
                 val monSd = readSlantDistanceCompat(data)
                 val monHasSd = monSd.isFinite() && monSd > 0.001
+                val monHa = readDoubleCompat(data, "observe_angle_h")
+                val monVa = readDoubleCompat(data, "observe_angle_v")
+                val trackingActiveNow = isTrackingSessionActive || isTrackingRpcStarted
+                if (trackingActiveNow && monHasSd) {
+                    val sdChanged =
+                        !lastTrackingSdValue.isFinite() ||
+                            kotlin.math.abs(monSd - lastTrackingSdValue) > 0.0005
+                    lastTrackingSdValue = monSd
+                    if (sdChanged) {
+                        lastTrackingSdChangedAtMs = nowMs
+                    }
+                    lastTrackingSample = IpcResponse(arg1, arg2, data)
+                    lastTrackingSampleAtMs = nowMs
+                    lastTrackingSampleChanged = sdChanged
+                    lastTrackingSampleConsumed = false
+                    if (!loggedFirstTrackingSd) {
+                        loggedFirstTrackingSd = true
+                        emitJsonEvent("ft_log") {
+                            put("message", "IPC RX 10810(tracking) 初回SD受信 sd=${String.format("%.4f", monSd)}")
+                        }
+                    }
+                }
+                if (trackingChannel != null && (monHasSd || (trackingActiveNow && isValidFtAnglePair(monHa, monVa)))) {
+                    trackingChannel?.trySend(IpcResponse(arg1, arg2, data))
+                }
                 if (!isObserving && !isTrackingSessionActive) {
                     idleMonitoringHasSd = monHasSd
                 } else if (isObserving && !isTrackingSessionActive) {
@@ -789,12 +814,10 @@ class FtConnectTransport(
                     }
                 }
                 emitJsonEvent("monitoring") {
-                    val ha = readDoubleCompat(data, "observe_angle_h")
-                    val va = readDoubleCompat(data, "observe_angle_v")
-                    val anglesValid = isValidFtAnglePair(ha, va)
-                    if (anglesValid && ha.isFinite()) put("haRad", ha)
-                    if (anglesValid && isValidFtVa(va)) put("vaRad", va)
-                    if (isTrackingSessionActive && monHasSd) put("sd", monSd)
+                    val anglesValid = isValidFtAnglePair(monHa, monVa)
+                    if (anglesValid && monHa.isFinite()) put("haRad", monHa)
+                    if (anglesValid && isValidFtVa(monVa)) put("vaRad", monVa)
+                    if (trackingActiveNow && monHasSd) put("sd", monSd)
                     if (locked != null) {
                         put("prismLocked", locked)
                     }
@@ -835,7 +858,9 @@ class FtConnectTransport(
                 if (data != null) {
                     val wireType = readIntCompat(data, "target_type", cachedWireTargetType)
                     cachedWireTargetType = wireType
-                    if (wireType == 3 || wireType == 5 || wireType == 18) prismWireType = wireType
+                    if (wireType == 3 || wireType == 5 || wireType == 15 || wireType == 16 || wireType == 18 || wireType == 19) {
+                        prismWireType = wireType
+                    }
                     cachedTargetType = wireTypeToApp(wireType)
                     val gotTargetId = readIntCompat(data, "active_target_id", cachedActiveTargetId)
                     cachedActiveTargetId = gotTargetId
@@ -1686,12 +1711,8 @@ class FtConnectTransport(
             IpcResponse(-1, 0, Bundle().apply { putBoolean("aborted", true) })
         )
         if (isConnected) {
-            val stopSent = runCatching {
-                requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 700)
-                true
-            }.getOrDefault(false)
-            if (!stopSent) {
-                runCatching { sendFireAndForget(MSG_OBSERVE_STOP, null) }
+            runCatching {
+                requestRawIpc(MSG_OBSERVE_STOP, MSG_OBSERVE_STOP_RESPONSE, null, 1200)
             }
         }
         isJoystickActive = false
@@ -2049,12 +2070,12 @@ class FtConnectTransport(
                 kotlinx.coroutines.delay(140L - sinceSwitch)
             }
             val timeoutMs = when {
-                cachedTargetType == 1 -> 10000L
+                cachedTargetType == 1 -> 12000L
                 fastRequested -> 5000L
                 else -> 7000L
             }
             val retryTimeoutMs = when {
-                cachedTargetType == 1 -> 11000L
+                cachedTargetType == 1 -> 13000L
                 fastRequested -> 6500L
                 else -> 8500L
             }
@@ -3319,10 +3340,11 @@ class FtConnectTransport(
         targetId: Int,
         useLaser: Boolean,
         guideLight: Boolean,
-        lockMode: Int
+        lockMode: Int,
+        explicitWireType: Int? = null
     ): Bundle? {
         return requestRaw(MSG_SET_SETTING_PARAM, MSG_SET_SETTING_PARAM_RESPONSE, Bundle().apply {
-            putInt("target_type", wireTypeFor(targetType))
+            putInt("target_type", explicitWireType ?: wireTypeFor(targetType))
             putInt("active_target_id", targetId)
             putBoolean("use_laser", useLaser)
             putBoolean("guide_light", guideLight)
@@ -3373,33 +3395,74 @@ class FtConnectTransport(
                 kotlinx.coroutines.delay(100)
             }
 
+            val initialWireType = wireTypeFor(targetType)
+            var appliedWireType = initialWireType
             val effectiveGuideLight = if (guideLightExplicitByUser) guideLight else false
             emitJsonEvent("ft_log") {
                 put(
                     "message",
-                    "IPC TX SET_SETTING_PARAM targetType=$targetType targetId=$resolvedTargetId prismId=$cachedPrismTargetId useLaser=$useLaser guideLight=$effectiveGuideLight lockMode=$effectiveLockMode"
+                    "IPC TX SET_SETTING_PARAM targetType=$targetType wireType=$initialWireType targetId=$resolvedTargetId prismId=$cachedPrismTargetId useLaser=$useLaser guideLight=$effectiveGuideLight lockMode=$effectiveLockMode"
                 )
             }
 
             var appliedTargetType = targetType
-            var res = sendSettingParamRaw(targetType, resolvedTargetId, useLaser, effectiveGuideLight, effectiveLockMode)
+            var res = sendSettingParamRaw(targetType, resolvedTargetId, useLaser, effectiveGuideLight, effectiveLockMode, initialWireType)
                 ?: throw IllegalStateException("FTConnect ターゲット/レーザー設定タイムアウト")
             var ok = readResultFlag(res, "set_parameter_result", "result") ?: false
             var err = res.getString("error_message")
 
             emitJsonEvent("ft_log") {
-                put("message", "IPC RX SET_SETTING_PARAM ok=$ok targetType=$targetType ${summarizeBundle(res)}")
+                put("message", "IPC RX SET_SETTING_PARAM ok=$ok targetType=$targetType wireType=$initialWireType ${summarizeBundle(res)}")
+            }
+
+            // Prism (targetType=0) fallback when switching back from DR/Sheet:
+            // fetch real prism target id and try alternate prism wire types / lockMode if rejected
+            if (!ok && targetType == 0) {
+                if (cachedPrismTargetId <= 0) {
+                    runCatching {
+                        requestRawIpc(MSG_GET_PRISM_TARGET, MSG_GET_PRISM_TARGET_RESPONSE, null, 2000)
+                    }
+                    kotlinx.coroutines.delay(60)
+                }
+                val fetchedId = if (cachedPrismTargetId > 0) cachedPrismTargetId else resolvedTargetId
+                val wireCandidates = listOf(prismWireType, 3, 5, 16, 18, 19).distinct()
+                val lockCandidates = if (effectiveLockMode == 0) listOf(0, 1) else listOf(effectiveLockMode, 0)
+                outer@ for (candLock in lockCandidates) {
+                    for (candWire in wireCandidates) {
+                        if (candWire == initialWireType && fetchedId == resolvedTargetId && candLock == effectiveLockMode) continue
+                        val retryRes = sendSettingParamRaw(0, fetchedId, useLaser, effectiveGuideLight, candLock, candWire)
+                        if (retryRes != null) {
+                            val retryOk = readResultFlag(retryRes, "set_parameter_result", "result") ?: false
+                            emitJsonEvent("ft_log") {
+                                put("message", "IPC RX SET_SETTING_PARAM(PRISM retry wire=$candWire id=$fetchedId lock=$candLock) ok=$retryOk ${summarizeBundle(retryRes)}")
+                            }
+                            if (retryOk) {
+                                appliedTargetType = 0
+                                appliedWireType = candWire
+                                prismWireType = candWire
+                                appliedTargetId = fetchedId
+                                effectiveLockMode = candLock
+                                ok = true
+                                err = null
+                                break@outer
+                            } else {
+                                err = retryRes.getString("error_message") ?: err
+                            }
+                        }
+                    }
+                }
             }
 
             // DR (non-prism) fallback: retry with active_target_id = 0 when a prism target id is rejected
             if (!ok && targetType == 1 && resolvedTargetId != 0) {
-                val drRetryRes = sendSettingParamRaw(1, 0, useLaser, effectiveGuideLight, 0)
+                val drRetryRes = sendSettingParamRaw(1, 0, useLaser, effectiveGuideLight, 0, 0)
                 if (drRetryRes != null) {
                     emitJsonEvent("ft_log") {
                         put("message", "IPC RX SET_SETTING_PARAM(DR targetId=0) ${summarizeBundle(drRetryRes)}")
                     }
                     if (readResultFlag(drRetryRes, "set_parameter_result", "result") == true) {
                         appliedTargetType = 1
+                        appliedWireType = 0
                         appliedTargetId = 0
                         effectiveLockMode = 0
                         ok = true
@@ -3431,6 +3494,7 @@ class FtConnectTransport(
                     val fallbackRes = sendSettingParamRaw(0, resolvedTargetId, useLaser, effectiveGuideLight, effectiveLockMode)
                     if (fallbackRes != null && readResultFlag(fallbackRes, "set_parameter_result", "result") == true) {
                         appliedTargetType = 0
+                        appliedWireType = wireTypeFor(0)
                         ok = true
                         err = null
                     }
@@ -3438,7 +3502,7 @@ class FtConnectTransport(
             }
 
             if (ok) {
-                cachedWireTargetType = appTypeToWire(appliedTargetType)
+                cachedWireTargetType = appliedWireType
                 cachedTargetType = appliedTargetType
                 settingsCommitted = true
                 autolockConfirmed = effectiveLockMode != 0
