@@ -2060,11 +2060,6 @@ class FtConnectTransport(
                 if (stopOk) {
                     isTrackingRpcStarted = false
                 }
-                if (cachedTargetLockMode != 0) {
-                    runCatching {
-                        requestRawIpc(MSG_PRISM_WORKINGMODE_FIX, MSG_PRISM_WORKINGMODE_FIX_RESPONSE, null, 1200)
-                    }
-                }
                 kotlinx.coroutines.delay(250)
             }
             val fastMode = isTrackingSessionActive && useTrackingFast
@@ -2591,18 +2586,61 @@ class FtConnectTransport(
                 // 2) サーチはプリズムターゲット＋Autolock(wire=2) が前提
                 targetLockExplicitByUser = true
                 if (cachedTargetType == 1) {
-                    val restoreId = if (cachedPrismTargetId > 0) cachedPrismTargetId else 0
-                    val res = runCatching {
-                        sendSettingParamRaw(0, restoreId, false, cachedGuideLight, 1)
+                    var restoreId = if (cachedPrismTargetId > 0) cachedPrismTargetId else 0
+                    val initialWire = wireTypeFor(0)
+                    var appliedWire = initialWire
+                    var appliedLock = 1
+                    var res = runCatching {
+                        sendSettingParamRaw(0, restoreId, false, cachedGuideLight, 1, initialWire)
                     }.getOrNull()
-                    if (res?.let { readResultFlag(it, "set_parameter_result", "result") } == true) {
+                    var ok = res?.let { readResultFlag(it, "set_parameter_result", "result") } == true
+                    if (!ok) {
+                        if (cachedPrismTargetId <= 0) {
+                            runCatching {
+                                requestRawIpc(MSG_GET_PRISM_TARGET, MSG_GET_PRISM_TARGET_RESPONSE, null, 2000)
+                            }
+                            kotlinx.coroutines.delay(60)
+                        }
+                        val fetchedId = if (cachedPrismTargetId > 0) cachedPrismTargetId else restoreId
+                        val wireCandidates = listOf(prismWireType, 3, 5, 16, 18, 19).distinct()
+                        val lockCandidates = listOf(1, 0)
+                        outer@ for (candLock in lockCandidates) {
+                            for (candWire in wireCandidates) {
+                                if (candWire == initialWire && fetchedId == restoreId && candLock == 1) continue
+                                val retryRes = runCatching {
+                                    sendSettingParamRaw(0, fetchedId, false, cachedGuideLight, candLock, candWire)
+                                }.getOrNull()
+                                if (retryRes != null) {
+                                    val retryOk = readResultFlag(retryRes, "set_parameter_result", "result") ?: false
+                                    emitJsonEvent("ft_log") {
+                                        put("message", "IPC RX SEARCH PRISM retry wire=$candWire id=$fetchedId lock=$candLock ok=$retryOk ${summarizeBundle(retryRes)}")
+                                    }
+                                    if (retryOk) {
+                                        restoreId = fetchedId
+                                        appliedWire = candWire
+                                        prismWireType = candWire
+                                        appliedLock = candLock
+                                        ok = true
+                                        break@outer
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (ok) {
                         cachedTargetType = 0
-                        cachedWireTargetType = appTypeToWire(0)
+                        cachedWireTargetType = appliedWire
                         cachedActiveTargetId = restoreId
                         cachedUseLaser = false
-                        cachedTargetLockMode = 1
-                        autolockConfirmed = true
+                        cachedTargetLockMode = appliedLock
                         settingsCommitted = true
+                        if (appliedLock != 1) {
+                            if (!setLockModeRaw(1)) {
+                                throw IllegalStateException("追尾(Autolock)モードに切り替えられませんでした")
+                            }
+                        } else {
+                            autolockConfirmed = true
+                        }
                         kotlinx.coroutines.delay(50)
                     } else {
                         throw IllegalStateException("サーチ用のプリズム設定に切り替えられませんでした")

@@ -1634,6 +1634,33 @@ export class TrimbleS5Driver {
         }
       };
 
+      const recordContinuousTrkStreamSd = (streamSd: number) => {
+        const nowMs = Date.now();
+        const sdChanged =
+          !Number.isFinite(this.continuousTrkLastStreamSd) ||
+          Math.abs(streamSd - this.continuousTrkLastStreamSd) > 0.0005;
+        this.continuousTrkLastStreamSd = streamSd;
+        this.continuousTrkLastStreamSdAt = nowMs;
+        if (sdChanged) {
+          this.continuousTrkLastStreamChangedAt = nowMs;
+          this.continuousTrkLastStreamHa = this.telemetry.haRad;
+          this.continuousTrkLastStreamVa = this.telemetry.vaRad;
+          if (this.continuousTrkStreamStale || this.continuousTrkForceDirectObserve) {
+            this.continuousTrkStreamStale = false;
+            this.continuousTrkForceDirectObserve = false;
+          }
+        } else if (!Number.isFinite(this.continuousTrkLastStreamHa)) {
+          this.continuousTrkLastStreamHa = this.telemetry.haRad;
+          this.continuousTrkLastStreamVa = this.telemetry.vaRad;
+        }
+        this.telemetry.sd = streamSd;
+        this.bumpSdSeq();
+        this.telemetry.hd = Math.abs(this.telemetry.sd * Math.sin(this.telemetry.vaRad));
+        this.telemetry.vd = this.telemetry.sd * Math.cos(this.telemetry.vaRad);
+        this.continuousTrkConsecutiveLockLoss = 0;
+        this.telemetry.lastMeasureError = undefined;
+      };
+
       if (type === 'monitoring' || type === 'observe') {
         const ha = typeof ev.haRad === 'number' && Number.isFinite(ev.haRad) ? ev.haRad : undefined;
         const va = typeof ev.vaRad === 'number' && Number.isFinite(ev.vaRad) ? ev.vaRad : undefined;
@@ -1642,6 +1669,9 @@ export class TrimbleS5Driver {
           ha !== undefined && va !== undefined && Math.abs(ha) < 1e-9 && Math.abs(va) < 1e-9;
         if (!isZeroPair && ha !== undefined) {
           this.telemetry.haRad = normalizeRad(ha - this.haCircleOffsetRad);
+          if (type === 'monitoring' && this.continuousTrkActive) {
+            this.continuousTrkLastStreamAngleAt = Date.now();
+          }
         }
         if (!isZeroPair && va !== undefined && Math.abs(Math.sin(va)) > 1e-4) {
           this.telemetry.vaRad = normalizeRad(va);
@@ -1653,8 +1683,12 @@ export class TrimbleS5Driver {
             : this.continuousTrkActive;
         if (allowDistanceUpdate) {
           if (sd !== undefined && Number.isFinite(sd) && sd > 0.001) {
-            this.telemetry.sd = sd;
-            this.bumpSdSeq();
+            if (type === 'monitoring' && this.continuousTrkActive) {
+              recordContinuousTrkStreamSd(sd);
+            } else {
+              this.telemetry.sd = sd;
+              this.bumpSdSeq();
+            }
           }
           if (this.telemetry.sd > 0.001) {
             this.telemetry.hd = Math.abs(this.telemetry.sd * Math.sin(this.telemetry.vaRad));
@@ -1750,31 +1784,8 @@ export class TrimbleS5Driver {
           Number.isFinite(ev.sd) &&
           ev.sd > 0.001
         ) {
-          const nowMs = Date.now();
-          const sdChanged =
-            !Number.isFinite(this.continuousTrkLastStreamSd) ||
-            Math.abs(ev.sd - this.continuousTrkLastStreamSd) > 0.0005;
-          this.continuousTrkLastStreamSd = ev.sd;
-          this.continuousTrkLastStreamSdAt = nowMs;
-          if (sdChanged) {
-            this.continuousTrkLastStreamChangedAt = nowMs;
-            this.continuousTrkLastStreamHa = this.telemetry.haRad;
-            this.continuousTrkLastStreamVa = this.telemetry.vaRad;
-            if (this.continuousTrkStreamStale || this.continuousTrkForceDirectObserve) {
-              this.continuousTrkStreamStale = false;
-              this.continuousTrkForceDirectObserve = false;
-            }
-          } else if (!Number.isFinite(this.continuousTrkLastStreamHa)) {
-            this.continuousTrkLastStreamHa = this.telemetry.haRad;
-            this.continuousTrkLastStreamVa = this.telemetry.vaRad;
-          }
-          this.telemetry.sd = ev.sd;
-          this.bumpSdSeq();
-          this.telemetry.hd = Math.abs(this.telemetry.sd * Math.sin(this.telemetry.vaRad));
-          this.telemetry.vd = this.telemetry.sd * Math.cos(this.telemetry.vaRad);
+          recordContinuousTrkStreamSd(ev.sd);
           gotTrackingSd = true;
-          this.continuousTrkConsecutiveLockLoss = 0;
-          this.telemetry.lastMeasureError = undefined;
         }
         if (typeof ev.batteryPct === 'number') {
           this.telemetry.batteryPct = ev.batteryPct;
@@ -4060,7 +4071,7 @@ export class TrimbleS5Driver {
             this.continuousTrkForceDirectObserve = true;
             this.log(
               'SYS',
-              `10556 SD未配信 (${trkStreamMissCount}回目) -> 通常測距(10500)+角度監視へ切替`
+              `10556/10810 SD未配信 (${trkStreamMissCount}回目) -> 通常測距(10500)+角度監視へ切替`
             );
           } else {
             sawValid10556Stream = true;
