@@ -2705,7 +2705,7 @@ class FtConnectTransport(
                 chCloseSafe(stateCh)
                 monitoringLockWaiter = null
                 withContext(NonCancellable) {
-                    if (needStop || isSearchHardwareBusy || (searchDispatched && !lastKnownPrismLocked && !isMonitoringActive)) {
+                    if (needStop || isSearchHardwareBusy || (searchDispatched && lastKnownPrismLocked != true && !isMonitoringActive)) {
                         // サーチ中断/タイムアウト/未確定時のみ 10350→(NotSearching待機)→10255 で確定する
                         pauseMonitoringLocked()
                         withTimeoutOrNull(7500) { sendSearchStopAndFix(waitForIdle = needStop || isSearchHardwareBusy) }
