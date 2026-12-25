@@ -22,6 +22,7 @@ import {
   LineStyleType,
   MapOverlayConfig,
   normalizeServoSlewSpeeds,
+  OffsetDetail,
   PointType,
   PrismPreset,
   RawObservation,
@@ -3458,6 +3459,7 @@ export default function App() {
       offsetOut?: number;
       offsetRight?: number;
       offsetZ?: number;
+      offsetDetail?: OffsetDetail;
       preMeasured?: {meas1: S5Telemetry; meas2?: S5Telemetry};
       preComputedCoord?: {x: number; y: number; z: number};
       shouldAbortStore?: () => boolean;
@@ -3570,6 +3572,7 @@ export default function App() {
           stationSessionId: job.station.sessionId,
           stationName: job.station.stationName,
           backsightName: job.station.backsightName,
+          ...(params.offsetDetail ? {offsetDetail: params.offsetDetail} : {}),
           ...(obsSource ? {source: obsSource} : {}),
         };
         updateActiveJob((prev) => ({
@@ -3578,6 +3581,7 @@ export default function App() {
           observations: [newObs, ...prev.observations],
         }));
         advanceNextNameAfterMeasure(params.pointName, [...job.points, newPoint]);
+        await driver.restoreTrackingAfterStdRecord();
         triggerObserveFeedback(settings.sound, params.pointName);
         return newObs;
       }
@@ -3775,6 +3779,57 @@ export default function App() {
           ...(obsSource ? {source: obsSource} : {}),
         };
 
+        let resolvedOffsetDetail = params.offsetDetail;
+        if (
+          resolvedOffsetDetail &&
+          (resolvedOffsetDetail.method === 'offset' || resolvedOffsetDetail.method === 'pole')
+        ) {
+          const rawCoord = calcPointFromPolar({
+            stationX: job.station.stationX,
+            stationY: job.station.stationY,
+            stationZ: job.station.stationZ,
+            hi: job.station.hiUnset ? 0 : job.station.hi,
+            ht: htUnset ? 0 : ht,
+            haRad: finalHaRad,
+            vaRad: finalVaRad,
+            sd: finalSd,
+            zeroOffsetRad: job.station.backsightZeroOffsetRad,
+            scaleFactor: job.scaleFactor,
+            prismConstMm: selectedPrism.constantMm,
+            ppm: finalPpm,
+            face: params.twoFace ? 1 : meas1.face,
+            offsetOut: 0,
+            offsetRight: 0,
+            curvatureRefraction: settings.curvatureRefraction ?? true,
+          });
+          const calcRaw = getActiveCalc();
+          resolvedOffsetDetail = {
+            ...resolvedOffsetDetail,
+            sources: [
+              {
+                label: '元観測点',
+                x:
+                  calcRaw.coordMode === 'round'
+                    ? applyRule(rawCoord.x, calcRaw.coord, calcRaw)
+                    : Number(rawCoord.x.toFixed(4)),
+                y:
+                  calcRaw.coordMode === 'round'
+                    ? applyRule(rawCoord.y, calcRaw.coord, calcRaw)
+                    : Number(rawCoord.y.toFixed(4)),
+                z:
+                  params.dimension === '2D'
+                    ? job.station.stationZ
+                    : calcRaw.coordMode === 'round'
+                    ? applyRule(rawCoord.z, calcRaw.height, calcRaw)
+                    : Number(rawCoord.z.toFixed(4)),
+                sd: finalSd,
+                haRad: finalHaRad,
+                vaRad: finalVaRad,
+              },
+            ],
+          };
+        }
+
         const newObs: RawObservation = {
           id: `obs_${Date.now()}`,
           pointId: newPoint.id,
@@ -3798,6 +3853,7 @@ export default function App() {
           ...(offOut !== 0 ? {offsetOut: offOut} : {}),
           ...(offRight !== 0 ? {offsetRight: offRight} : {}),
           ...(offZ !== 0 ? {offsetZ: offZ} : {}),
+          ...(resolvedOffsetDetail ? {offsetDetail: resolvedOffsetDetail} : {}),
           pattern: params.pattern,
           timestamp: new Date().toLocaleTimeString('ja-JP', {hour12: false}),
           twoFaceCheck,

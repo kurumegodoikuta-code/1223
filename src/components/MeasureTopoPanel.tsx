@@ -6,11 +6,15 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  ChevronUp,
   Compass,
   Download,
   Eye,
   EyeOff,
   Link2,
+  Map as MapIcon,
+  Maximize2,
+  Minimize2,
   Minus,
   Plus,
   Ruler,
@@ -27,6 +31,7 @@ import {
   EdmMode,
   JobPhoto,
   MapOverlayConfig,
+  OffsetDetail,
   PrismPreset,
   RawObservation,
   S5Telemetry,
@@ -35,6 +40,7 @@ import {
   SurveyLine,
   SurveyPoint,
 } from '../types/survey';
+import {getOffsetMethodLabel, OffsetDetailBody} from './OffsetDetailViewer';
 import {
   calcAzimuthAndDist,
   calcPointFromPolar,
@@ -85,9 +91,22 @@ import {
   IconSpecialObs,
   IconSplitObs,
   IconStationSetupIllust,
+  IconThreePtOffset,
   IconTwoPtOffset,
   IconViewMenu,
 } from './SokurimoIcons';
+import {
+  computeThreePointOffset,
+  computeTwoPointOffset,
+  type OffsetSamplePoint,
+} from '../utils/offsetMath';
+import {
+  PoleOffsetDiagram,
+  SingleOffsetDiagram,
+  SplitObsDiagram,
+  ThreePtOffsetDiagram,
+  TwoPtOffsetDiagram,
+} from './OffsetDiagrams';
 
 export interface PreviewMeasureResult {
   pointName: string;
@@ -177,6 +196,7 @@ interface MeasureTopoPanelProps {
     offsetOut?: number;
     offsetRight?: number;
     offsetZ?: number;
+    offsetDetail?: OffsetDetail;
     preMeasured?: {meas1: S5Telemetry; meas2?: S5Telemetry};
     preComputedCoord?: {x: number; y: number; z: number};
     shouldAbortStore?: () => boolean;
@@ -386,7 +406,7 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
     description: string;
     onConfirm: () => void;
   } | null>(null);
-  const [numericObsScope, setNumericObsScope] = useState<'current' | 'all'>('current');
+  const [numericObsScope, setNumericObsScope] = useState<'current' | 'all' | 'special'>('current');
   const [mapModeReq, setMapModeReq] = useState<{
     mode: 'pan' | 'turn_ts' | 'move_prism' | 'link_photo';
     seq: number;
@@ -469,10 +489,13 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
     }
   }, [nextPointName]);
 
-  // Special Observation (特殊観測: 測定のみ / オフセット / 2点オフセット / 距離方向個別 / ポール)
+  // Special Observation (特殊観測: 測定のみ / オフセット / 2点オフセット / 3点オフセット / 距離方向個別 / ポール)
   const [showSpecialDrawer, setShowSpecialDrawer] = useState(false);
+  const [specialDrawerSize, setSpecialDrawerSize] = useState<'min' | 'normal' | 'large'>('normal');
+  const [specialMapCollapsed, setSpecialMapCollapsed] = useState(true);
+  const [showSpecialModeList, setShowSpecialModeList] = useState(false);
   const [specialTab, setSpecialTab] = useState<
-    'offset' | 'two_pt_offset' | 'pole' | 'split' | 'measure_only'
+    'offset' | 'two_pt_offset' | 'three_pt_offset' | 'pole' | 'split' | 'measure_only'
   >('offset');
   const [measureOnlyResult, setMeasureOnlyResult] = useState<{
     haRad: number;
@@ -494,21 +517,41 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
   const [offsetRight, setOffsetRight] = useState<number>(0);
   const [poleVertOffsetStr, setPoleVertOffsetStr] = useState<string>('0');
   const [poleHorizOffsetStr, setPoleHorizOffsetStr] = useState<string>('0');
-  const poleVertOffset = parseFloat(poleVertOffsetStr) || 0;
-  const poleHorizOffset = parseFloat(poleHorizOffsetStr) || 0;
+  const parseDecimalInput = (raw: string): number => {
+    const normalized = raw
+      .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+      .replace(/[．。]/g, '.')
+      .replace(/[，,]/g, '.')
+      .replace(/[−ー－―]/g, '-')
+      .trim();
+    const val = parseFloat(normalized);
+    return Number.isFinite(val) ? val : 0;
+  };
+
+  const poleVertOffset = parseDecimalInput(poleVertOffsetStr);
+  const poleHorizOffset = parseDecimalInput(poleHorizOffsetStr);
 
   // Two-Point Offset (2点オフセット / 隠蔽点・延長・オフセット)
-  const [twoPtA, setTwoPtA] = useState<{x: number; y: number; z: number; sd: number} | null>(null);
-  const [twoPtB, setTwoPtB] = useState<{x: number; y: number; z: number; sd: number} | null>(null);
+  const [twoPtA, setTwoPtA] = useState<OffsetSamplePoint | null>(null);
+  const [twoPtB, setTwoPtB] = useState<OffsetSamplePoint | null>(null);
   const [twoPtOriginMode, setTwoPtOriginMode] = useState<'from_p2' | 'from_p1'>('from_p2');
   const [twoPtDistStr, setTwoPtDistStr] = useState<string>('0.500');
   const [twoPtSideStr, setTwoPtSideStr] = useState<string>('0.000');
   const [twoPtHeightMode, setTwoPtHeightMode] = useState<'3d_line' | 'p2_z'>('3d_line');
 
+  // Three-Point Offset (3点オフセット / 最小二乗近似直線・高精度延長・オフセット)
+  const [threePtA, setThreePtA] = useState<OffsetSamplePoint | null>(null);
+  const [threePtB, setThreePtB] = useState<OffsetSamplePoint | null>(null);
+  const [threePtC, setThreePtC] = useState<OffsetSamplePoint | null>(null);
+  const [threePtOriginMode, setThreePtOriginMode] = useState<'from_p3' | 'from_p1'>('from_p3');
+  const [threePtDistStr, setThreePtDistStr] = useState<string>('0.500');
+  const [threePtSideStr, setThreePtSideStr] = useState<string>('0.000');
+  const [threePtHeightMode, setThreePtHeightMode] = useState<'3d_line' | 'p3_z'>('3d_line');
+
   const applyOffsetSelection = (dir: 'out' | 'in' | 'left' | 'right', distStr: string) => {
     setOffsetDir(dir);
     setOffsetDistStr(distStr);
-    const val = Math.max(0, parseFloat(distStr) || 0);
+    const val = Math.max(0, parseDecimalInput(distStr));
     if (dir === 'out') {
       setOffsetOut(val);
       setOffsetRight(0);
@@ -534,6 +577,38 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
     edmMode: EdmMode;
   } | null>(null);
 
+  const clearSpecialValues = () => {
+    setMeasureOnlyResult(null);
+    setOffsetDir('out');
+    setOffsetDistStr('0');
+    setOffsetOut(0);
+    setOffsetRight(0);
+    setPoleVertOffsetStr('0');
+    setPoleHorizOffsetStr('0');
+    setSplitDir(null);
+    setSplitDist(null);
+    setTwoPtA(null);
+    setTwoPtB(null);
+    setTwoPtOriginMode('from_p2');
+    setTwoPtHeightMode('3d_line');
+    setTwoPtDistStr('0');
+    setTwoPtSideStr('0');
+    setThreePtA(null);
+    setThreePtB(null);
+    setThreePtC(null);
+    setThreePtOriginMode('from_p3');
+    setThreePtHeightMode('3d_line');
+    setThreePtDistStr('0');
+    setThreePtSideStr('0');
+    setShowSpecialModeList(false);
+  };
+
+  const finishSpecialObservation = () => {
+    clearSpecialValues();
+    setShowSpecialDrawer(false);
+    setSpecialTab('offset');
+  };
+
   // Observation Result Confirmation Modal (HA / VA / SD / HD only)
   const [obsResultModal, setObsResultModal] = useState<{
     pointName: string;
@@ -555,8 +630,10 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       offsetOut?: number;
       offsetRight?: number;
       offsetZ?: number;
+      offsetDetail?: OffsetDetail;
       preMeasured?: {meas1: S5Telemetry; meas2?: S5Telemetry};
       preComputedCoord?: {x: number; y: number; z: number};
+      preComputedLabel?: '2点オフセット' | '3点オフセット';
     };
   } | null>(null);
   const autoCloseTimerRef = useRef<number | null>(null);
@@ -853,45 +930,28 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
     twoPtA && twoPtB
       ? Math.hypot(twoPtB.x - twoPtA.x, twoPtB.y - twoPtA.y, twoPtB.z - twoPtA.z)
       : 0;
-  const twoPtResult = (() => {
-    if (!twoPtA || !twoPtB || twoPtSpanSd < 0.005) return null;
-    const dx = twoPtB.x - twoPtA.x;
-    const dy = twoPtB.y - twoPtA.y;
-    const dz = twoPtB.z - twoPtA.z;
-    const dist = parseFloat(twoPtDistStr);
-    const longDist = Number.isFinite(dist) ? dist : 0;
-    const side = parseFloat(twoPtSideStr);
-    const latDist = Number.isFinite(side) ? side : 0;
-    const origin = twoPtOriginMode === 'from_p2' ? twoPtB : twoPtA;
-    const ux2 = twoPtSpanHd >= 0.002 ? dx / twoPtSpanHd : 0;
-    const uy2 = twoPtSpanHd >= 0.002 ? dy / twoPtSpanHd : 0;
-    const rx = -uy2;
-    const ry = ux2;
-    let baseX: number;
-    let baseY: number;
-    let baseZ: number;
-    if (twoPtHeightMode === '3d_line') {
-      const ux3 = dx / twoPtSpanSd;
-      const uy3 = dy / twoPtSpanSd;
-      const uz3 = dz / twoPtSpanSd;
-      baseX = origin.x + ux3 * longDist;
-      baseY = origin.y + uy3 * longDist;
-      baseZ = origin.z + uz3 * longDist;
-    } else {
-      baseX = origin.x + ux2 * longDist;
-      baseY = origin.y + uy2 * longDist;
-      baseZ = twoPtB.z;
-    }
-    const calc = getActiveCalc();
-    return {
-      x: calc.coordMode === 'round' ? applyRule(baseX + rx * latDist, calc.coord, calc) : Number((baseX + rx * latDist).toFixed(4)),
-      y: calc.coordMode === 'round' ? applyRule(baseY + ry * latDist, calc.coord, calc) : Number((baseY + ry * latDist).toFixed(4)),
-      z:
-        calc.coordMode === 'round'
-          ? applyRule(baseZ, calc.height, calc)
-          : Number(baseZ.toFixed(4)),
-    };
-  })();
+  const twoPtLongDist = parseDecimalInput(twoPtDistStr);
+  const twoPtLatDist = parseDecimalInput(twoPtSideStr);
+  const twoPtResult = computeTwoPointOffset(
+    twoPtA,
+    twoPtB,
+    twoPtOriginMode,
+    twoPtHeightMode,
+    twoPtLongDist,
+    twoPtLatDist
+  );
+
+  const threePtLongDist = parseDecimalInput(threePtDistStr);
+  const threePtLatDist = parseDecimalInput(threePtSideStr);
+  const threePtResult = computeThreePointOffset(
+    threePtA,
+    threePtB,
+    threePtC,
+    threePtOriginMode,
+    threePtHeightMode,
+    threePtLongDist,
+    threePtLatDist
+  );
 
   const hasSplitCapture =
     !hideSpecialObservation &&
@@ -901,8 +961,13 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
     !hideSpecialObservation &&
     specialTab === 'two_pt_offset' &&
     (twoPtA !== null || twoPtB !== null);
+  const hasThreePtCapture =
+    !hideSpecialObservation &&
+    specialTab === 'three_pt_offset' &&
+    (threePtA !== null || threePtB !== null || threePtC !== null);
   const hasAnySpecialActive =
-    !hideSpecialObservation && (hasActiveOffset || hasSplitCapture || hasTwoPtCapture);
+    !hideSpecialObservation &&
+    (hasActiveOffset || hasSplitCapture || hasTwoPtCapture || hasThreePtCapture);
 
   const previewCoord = calcPointFromPolar({
     stationX: station.stationX,
@@ -945,6 +1010,87 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
             edmMode: splitDist ? splitDist.edmMode : telemetry.edmMode,
           }
         : undefined;
+    let offsetDetail: OffsetDetail | undefined;
+    if (!hideSpecialObservation) {
+      if (specialTab === 'split' && (splitDir !== null || splitDist !== null)) {
+        offsetDetail = {
+          method: 'split',
+          sources: [
+            ...(splitDir
+              ? [
+                  {
+                    label: '方向角',
+                    x: previewCoord.x,
+                    y: previewCoord.y,
+                    z: previewZ,
+                    haRad: splitDir.haRad,
+                    vaRad: splitDir.vaRad,
+                  },
+                ]
+              : []),
+            ...(splitDist
+              ? [
+                  {
+                    label: '距離',
+                    x: previewCoord.x,
+                    y: previewCoord.y,
+                    z: previewZ,
+                    sd: splitDist.sd,
+                  },
+                ]
+              : []),
+          ],
+        };
+      } else if (
+        specialTab === 'offset' &&
+        (Math.abs(offsetOut) > 1e-4 || Math.abs(offsetRight) > 1e-4)
+      ) {
+        const dirLabel = {out: '奥', in: '手前', left: '左', right: '右'}[offsetDir];
+        offsetDetail = {
+          method: 'offset',
+          dirLabel,
+          distM: Math.abs(parseDecimalInput(offsetDistStr)),
+          sources: [
+            {
+              label: '元観測点',
+              x: previewCoord.x,
+              y: previewCoord.y,
+              z: previewZ,
+              sd: effectiveSd,
+              haRad: effectiveHaRad,
+              vaRad: effectiveVaRad,
+            },
+          ],
+        };
+      } else if (
+        specialTab === 'pole' &&
+        (Math.abs(poleVertOffset) > 1e-4 || Math.abs(poleHorizOffset) > 1e-4)
+      ) {
+        offsetDetail = {
+          method: 'pole',
+          vertM: poleVertOffset,
+          horizM: poleHorizOffset,
+          sources: [
+            {
+              label: '元観測点',
+              x: previewCoord.x,
+              y: previewCoord.y,
+              z: previewZ,
+              sd: effectiveSd,
+              haRad: effectiveHaRad,
+              vaRad: effectiveVaRad,
+            },
+          ],
+        };
+      }
+    }
+    const effectiveObsMode: 'HV' | 'HD' | 'SD' =
+      !hideSpecialObservation &&
+      hasActiveOffset &&
+      (specialTab === 'offset' || specialTab === 'pole') &&
+      obsMode === 'HV'
+        ? 'SD'
+        : obsMode;
     return {
       pointName: ptName,
       duplicateSkippedFrom: dupRes.wasDuplicate ? rawPtName : undefined,
@@ -954,10 +1100,11 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       decrementName,
       dimension,
       pattern: twoFace ? '対回' : '単回',
-      obsMode,
+      obsMode: effectiveObsMode,
       offsetOut: totalOffsetOut,
       offsetRight: totalOffsetRight,
       offsetZ: totalOffsetZ,
+      offsetDetail,
       preMeasured: combinedSplitMeas ? {meas1: combinedSplitMeas} : undefined,
     };
   };
@@ -994,7 +1141,16 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       offsetZ: params.offsetZ,
     });
     resetBoundaryMarkerAfterMeasure();
-    if (specialTab === 'split' && (splitDir || splitDist)) {
+    const recordedSpecial =
+      showSpecialDrawer ||
+      hasAnySpecialActive ||
+      Boolean(params.offsetDetail) ||
+      Math.abs(params.offsetOut ?? 0) > 1e-4 ||
+      Math.abs(params.offsetRight ?? 0) > 1e-4 ||
+      Math.abs(params.offsetZ ?? 0) > 1e-4;
+    if (recordedSpecial) {
+      finishSpecialObservation();
+    } else if (specialTab === 'split' && (splitDir || splitDist)) {
       setSplitDir(null);
       setSplitDist(null);
     }
@@ -1048,6 +1204,38 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       ? resolveUniquePointName(rawPtName, namingPoints, decrementName ? -1 : 1, obsListForDupCheck)
       : {name: rawPtName, wasDuplicate: false};
     const ptName = dupRes.name;
+    const twoPtDetail: OffsetDetail | undefined =
+      twoPtA && twoPtB
+        ? {
+            method: 'two_pt_offset',
+            originMode: twoPtOriginMode,
+            heightMode: twoPtHeightMode,
+            distM: twoPtLongDist,
+            sideM: twoPtLatDist,
+            spanHdM: twoPtSpanHd,
+            spanSdM: twoPtSpanSd,
+            sources: [
+              {
+                label: 'P1',
+                x: twoPtA.x,
+                y: twoPtA.y,
+                z: twoPtA.z,
+                sd: twoPtA.sd,
+                haRad: twoPtA.haRad,
+                vaRad: twoPtA.vaRad,
+              },
+              {
+                label: 'P2',
+                x: twoPtB.x,
+                y: twoPtB.y,
+                z: twoPtB.z,
+                sd: twoPtB.sd,
+                haRad: twoPtB.haRad,
+                vaRad: twoPtB.vaRad,
+              },
+            ],
+          }
+        : undefined;
     const twoPtParams = {
       pointName: ptName,
       code: resolvedCode,
@@ -1057,7 +1245,9 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       dimension,
       pattern: '単回',
       obsMode: 'SD' as const,
+      offsetDetail: twoPtDetail,
       preComputedCoord: twoPtResult,
+      preComputedLabel: '2点オフセット' as const,
     };
 
     if (obsResultDisplay === 'show') {
@@ -1090,7 +1280,15 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       return;
     }
 
-    const stored = await onMeasureAndStore(twoPtParams);
+    let stored: RawObservation | undefined;
+    try {
+      stored = await onMeasureAndStore(twoPtParams);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '記録処理でエラーが発生しました';
+      setLastNotice(`測距エラー: ${msg}`);
+      window.setTimeout(() => setLastNotice(null), 3500);
+      return;
+    }
     if (!stored) {
       const latestTel = getLatestTelemetry?.() ?? telemetryRef.current;
       const errText = latestTel.lastMeasureError || latestTel.lastWarning || '記録できませんでした';
@@ -1111,8 +1309,7 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       offsetZ: 0,
     });
     resetBoundaryMarkerAfterMeasure();
-    setTwoPtA(null);
-    setTwoPtB(null);
+    finishSpecialObservation();
     if (obsResultDisplay === 'auto1s' && stored) {
       clearAutoCloseTimer();
       setObsResultModal({
@@ -1135,6 +1332,165 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
         : `${ptName} を2点オフセットで記録しました`
     );
     window.setTimeout(() => setLastNotice(null), 2400);
+  };
+
+  const handleThreePtRecordDirect = async () => {
+    clearAutoCloseTimer();
+    if (!threePtResult) {
+      setLastNotice('P1・P2・P3を観測してください (直線距離5mm以上)');
+      window.setTimeout(() => setLastNotice(null), 2600);
+      return;
+    }
+    const rawPtName =
+      nextPointName.trim() || `P${String(recentPoints.length + 1).padStart(3, '0')}`;
+    const dupRes = avoidDuplicatePointName
+      ? resolveUniquePointName(rawPtName, namingPoints, decrementName ? -1 : 1, obsListForDupCheck)
+      : {name: rawPtName, wasDuplicate: false};
+    const ptName = dupRes.name;
+    const coord = {x: threePtResult.x, y: threePtResult.y, z: threePtResult.z};
+    const threePtDetail: OffsetDetail | undefined =
+      threePtA && threePtB && threePtC
+        ? {
+            method: 'three_pt_offset',
+            originMode: threePtOriginMode,
+            heightMode: threePtHeightMode,
+            distM: threePtLongDist,
+            sideM: threePtLatDist,
+            spanHdM: threePtResult.spanHd,
+            spanSdM: threePtResult.spanSd,
+            slopeDeg: threePtResult.slopeDeg,
+            maxResidualMm: threePtResult.maxResidualMm,
+            rmseResidualMm: threePtResult.rmseResidualMm,
+            sources: [
+              {
+                label: 'P1',
+                x: threePtA.x,
+                y: threePtA.y,
+                z: threePtA.z,
+                sd: threePtA.sd,
+                haRad: threePtA.haRad,
+                vaRad: threePtA.vaRad,
+                residualMm: threePtResult.residualsMm[0],
+              },
+              {
+                label: 'P2',
+                x: threePtB.x,
+                y: threePtB.y,
+                z: threePtB.z,
+                sd: threePtB.sd,
+                haRad: threePtB.haRad,
+                vaRad: threePtB.vaRad,
+                residualMm: threePtResult.residualsMm[1],
+              },
+              {
+                label: 'P3',
+                x: threePtC.x,
+                y: threePtC.y,
+                z: threePtC.z,
+                sd: threePtC.sd,
+                haRad: threePtC.haRad,
+                vaRad: threePtC.vaRad,
+                residualMm: threePtResult.residualsMm[2],
+              },
+            ],
+          }
+        : undefined;
+    const threePtParams = {
+      pointName: ptName,
+      code: resolvedCode,
+      boundaryMarker: resolvedBoundaryMarker,
+      twoFace: false,
+      decrementName,
+      dimension,
+      pattern: '単回',
+      obsMode: 'SD' as const,
+      offsetDetail: threePtDetail,
+      preComputedCoord: coord,
+      preComputedLabel: '3点オフセット' as const,
+    };
+
+    if (obsResultDisplay === 'show') {
+      const inv = calcAzimuthAndDist(
+        station.stationX,
+        station.stationY,
+        station.stationZ,
+        coord.x,
+        coord.y,
+        coord.z
+      );
+      const sf = scaleFactor > 0 ? scaleFactor : 1;
+      const effHiInv = station.hiUnset ? 0 : station.hi;
+      const effHtInv = htUnset ? 0 : ht;
+      const vdInv = coord.z + effHtInv - (station.stationZ + effHiInv);
+      const hdInv = inv.hd;
+      const groundHdInv = hdInv / sf;
+      const sdInv = Math.hypot(groundHdInv, vdInv);
+      const haInv = normalizeRad(inv.azimuthRad - station.backsightZeroOffsetRad);
+      const vaInv = normalizeRad(Math.atan2(groundHdInv, vdInv));
+      setObsResultModal({
+        pointName: ptName,
+        haRad: haInv,
+        vaRad: vaInv,
+        sd: sdInv,
+        hd: hdInv,
+        mode: 'confirm',
+        measureParams: threePtParams,
+      });
+      return;
+    }
+
+    let stored: RawObservation | undefined;
+    try {
+      stored = await onMeasureAndStore(threePtParams);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '記録処理でエラーが発生しました';
+      setLastNotice(`測距エラー: ${msg}`);
+      window.setTimeout(() => setLastNotice(null), 3500);
+      return;
+    }
+    if (!stored) {
+      const latestTel = getLatestTelemetry?.() ?? telemetryRef.current;
+      const errText = latestTel.lastMeasureError || latestTel.lastWarning || '記録できませんでした';
+      setLastNotice(
+        errText.includes('停止') || errText.includes('中止')
+          ? errText
+          : `測距エラー: ${errText}`
+      );
+      window.setTimeout(() => setLastNotice(null), 3500);
+      return;
+    }
+    recordUndoEntry(stored);
+    afterMeasureStored?.(stored, {
+      dimension: threePtParams.dimension,
+      code: threePtParams.code,
+      offsetOut: 0,
+      offsetRight: 0,
+      offsetZ: 0,
+    });
+    resetBoundaryMarkerAfterMeasure();
+    finishSpecialObservation();
+    if (obsResultDisplay === 'auto1s' && stored) {
+      clearAutoCloseTimer();
+      setObsResultModal({
+        pointName: stored.targetName,
+        haRad: stored.haRad,
+        vaRad: stored.vaRad,
+        sd: stored.sd,
+        hd: stored.hd,
+        twoFaceCheck: stored.twoFaceCheck,
+        mode: 'auto1s',
+      });
+      autoCloseTimerRef.current = window.setTimeout(() => {
+        setObsResultModal(null);
+        autoCloseTimerRef.current = null;
+      }, 1000);
+    }
+    setLastNotice(
+      dupRes.wasDuplicate
+        ? `重複回避: ${rawPtName}→${ptName} を3点オフセットで記録 (最大残差 ${threePtResult.maxResidualMm.toFixed(1)}mm)`
+        : `${ptName} を3点オフセットで記録 (最大残差 ${threePtResult.maxResidualMm.toFixed(1)}mm)`
+    );
+    window.setTimeout(() => setLastNotice(null), 2800);
   };
 
   const handleMeasureOnly = async (shouldAbort?: () => boolean) => {
@@ -1208,13 +1564,50 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       specialTab === 'two_pt_offset' &&
       (showSpecialDrawer || twoPtA || twoPtB)
     ) {
-      await handleTwoPtRecordDirect();
+      if (!twoPtA) {
+        await handleCaptureTwoPtPoint(1);
+      } else if (!twoPtB) {
+        await handleCaptureTwoPtPoint(2);
+      } else {
+        await handleTwoPtRecordDirect();
+      }
       return;
+    }
+    if (
+      !hideSpecialObservation &&
+      specialTab === 'three_pt_offset' &&
+      (showSpecialDrawer || threePtA || threePtB || threePtC)
+    ) {
+      if (!threePtA) {
+        await handleCaptureThreePtPoint(1);
+      } else if (!threePtB) {
+        await handleCaptureThreePtPoint(2);
+      } else if (!threePtC) {
+        await handleCaptureThreePtPoint(3);
+      } else {
+        await handleThreePtRecordDirect();
+      }
+      return;
+    }
+    if (
+      !hideSpecialObservation &&
+      specialTab === 'split' &&
+      (showSpecialDrawer || splitDir !== null || splitDist !== null)
+    ) {
+      if (!splitDir) {
+        handleCaptureSplitDirection();
+        return;
+      }
+      if (!splitDist) {
+        await handleCaptureSplitDistance();
+        return;
+      }
     }
     const isSplitReady =
       !hideSpecialObservation &&
       specialTab === 'split' &&
-      (splitDir !== null || splitDist !== null);
+      splitDir !== null &&
+      splitDist !== null;
 
     if (obsResultDisplay === 'none') {
       await executeMeasureAndOpenAutoModal(false);
@@ -1280,7 +1673,17 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
         offsetZ: params.offsetZ,
       });
       resetBoundaryMarkerAfterMeasure();
-      if (isSplitReady) {
+      const recordedSpecialOnExceed =
+        showSpecialDrawer ||
+        hasAnySpecialActive ||
+        isSplitReady ||
+        Boolean(params.offsetDetail) ||
+        Math.abs(params.offsetOut ?? 0) > 1e-4 ||
+        Math.abs(params.offsetRight ?? 0) > 1e-4 ||
+        Math.abs(params.offsetZ ?? 0) > 1e-4;
+      if (recordedSpecialOnExceed) {
+        finishSpecialObservation();
+      } else if (isSplitReady) {
         setSplitDir(null);
         setSplitDist(null);
       }
@@ -1343,13 +1746,31 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       offsetZ: measureParams.offsetZ ?? 0,
     });
     resetBoundaryMarkerAfterMeasure();
-    if (specialTab === 'split' && (splitDir || splitDist)) {
-      setSplitDir(null);
-      setSplitDist(null);
-    }
-    if (measureParams.preComputedCoord) {
-      setTwoPtA(null);
-      setTwoPtB(null);
+    const recordedSpecialConfirm =
+      showSpecialDrawer ||
+      hasAnySpecialActive ||
+      Boolean(measureParams.offsetDetail) ||
+      Boolean(measureParams.preComputedCoord) ||
+      Math.abs(measureParams.offsetOut ?? 0) > 1e-4 ||
+      Math.abs(measureParams.offsetRight ?? 0) > 1e-4 ||
+      Math.abs(measureParams.offsetZ ?? 0) > 1e-4;
+    if (recordedSpecialConfirm) {
+      finishSpecialObservation();
+    } else {
+      if (specialTab === 'split' && (splitDir || splitDist)) {
+        setSplitDir(null);
+        setSplitDist(null);
+      }
+      if (measureParams.preComputedCoord) {
+        if (measureParams.preComputedLabel === '3点オフセット') {
+          setThreePtA(null);
+          setThreePtB(null);
+          setThreePtC(null);
+        } else {
+          setTwoPtA(null);
+          setTwoPtB(null);
+        }
+      }
     }
     const verifyResidual = stored
       ? formatVerifyResidualFromCoord(
@@ -1366,7 +1787,7 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
         : measureParams.obsMode === 'HV'
         ? `${measureParams.pointName} の角度を記録しました`
         : measureParams.preComputedCoord
-        ? `${measureParams.pointName} を2点オフセットで記録しました`
+        ? `${measureParams.pointName} を${measureParams.preComputedLabel ?? '2点オフセット'}で記録しました`
         : `${measureParams.pointName} を記録しました`
     );
     window.setTimeout(() => setLastNotice(null), verifyResidual ? 3600 : 2200);
@@ -1452,6 +1873,8 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
           ? applyRule(c.z, calc.height, calc)
           : Number(c.z.toFixed(4)),
       sd: m.sd,
+      haRad: m.haRad,
+      vaRad: m.vaRad,
     };
     if (slot === 1) {
       setTwoPtA(pt);
@@ -1461,6 +1884,59 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
     setLastNotice(
       `第${slot}点(P${slot})を取得しました (SD ${fmtDist(m.sd)}m)`
     );
+    window.setTimeout(() => setLastNotice(null), 2000);
+  };
+
+  const handleCaptureThreePtPoint = async (slot: 1 | 2 | 3) => {
+    const res = await onPreviewMeasure({
+      pointName: `OFF3_P${slot}`,
+      code: resolvedCode,
+      twoFace: false,
+      dimension,
+      obsMode: 'SD',
+    });
+    const m = res.meas1;
+    if (m.lastMeasureError) {
+      setLastNotice(`測距エラー: ${m.lastMeasureError}`);
+      window.setTimeout(() => setLastNotice(null), 3500);
+      return;
+    }
+    const c = calcPointFromPolar({
+      stationX: station.stationX,
+      stationY: station.stationY,
+      stationZ: station.stationZ,
+      hi: station.hiUnset ? 0 : station.hi,
+      ht: htUnset ? 0 : ht,
+      haRad: m.haRad,
+      vaRad: m.vaRad,
+      sd: m.sd,
+      zeroOffsetRad: station.backsightZeroOffsetRad,
+      scaleFactor,
+      prismConstMm: selectedPrism.constantMm,
+      ppm: m.ppm,
+      face: m.face,
+      curvatureRefraction,
+    });
+    const calc = getActiveCalc();
+    const pt: OffsetSamplePoint = {
+      x: calc.coordMode === 'round' ? applyRule(c.x, calc.coord, calc) : Number(c.x.toFixed(4)),
+      y: calc.coordMode === 'round' ? applyRule(c.y, calc.coord, calc) : Number(c.y.toFixed(4)),
+      z:
+        calc.coordMode === 'round'
+          ? applyRule(c.z, calc.height, calc)
+          : Number(c.z.toFixed(4)),
+      sd: m.sd,
+      haRad: m.haRad,
+      vaRad: m.vaRad,
+    };
+    if (slot === 1) {
+      setThreePtA(pt);
+    } else if (slot === 2) {
+      setThreePtB(pt);
+    } else {
+      setThreePtC(pt);
+    }
+    setLastNotice(`3点オフセット P${slot} を取得 (SD ${fmtDist(m.sd)}m)`);
     window.setTimeout(() => setLastNotice(null), 2000);
   };
 
@@ -2113,7 +2589,56 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
       {/* Body */}
       <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
       {viewMode === 'plot' ? (
+        !hideSpecialObservation && showSpecialDrawer && specialMapCollapsed ? (
+          <div className="shrink-0 bg-white border-b border-amber-200 px-2.5 py-1.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-slate-100 border border-slate-200 text-slate-600 shrink-0">
+                <MapIcon className="w-3.5 h-3.5" />
+              </span>
+              <span className="text-[11.5px] font-extrabold text-slate-800 whitespace-nowrap">
+                平面図
+              </span>
+              <span className="text-[10.5px] font-semibold text-slate-500 truncate">
+                最小化中
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setSpecialMapCollapsed(false);
+                setSpecialDrawerSize('normal');
+              }}
+              aria-label="平面図を展開表示"
+              className="min-h-[34px] px-2.5 rounded-lg bg-[#FEFCE8] hover:bg-[#FEF9C3] border border-amber-300 text-[11px] font-extrabold text-[#92400E] flex items-center gap-1 shrink-0 whitespace-nowrap"
+            >
+              <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+              <span>展開</span>
+            </button>
+          </div>
+        ) : (
         <div className="relative flex-1 min-h-0 flex flex-col bg-white">
+          {!hideSpecialObservation && showSpecialDrawer && (
+            <div className="shrink-0 bg-white border-b border-amber-200 px-2.5 py-1 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <MapIcon className="w-3.5 h-3.5 text-[#92400E] shrink-0" />
+                <span className="text-[11px] font-extrabold text-slate-900 whitespace-nowrap">
+                  平面図
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSpecialMapCollapsed(true);
+                  setSpecialDrawerSize('normal');
+                }}
+                aria-label="平面図を最小化して特殊観測を広く表示"
+                className="min-h-[32px] px-2.5 rounded-lg bg-white hover:bg-amber-50 border border-amber-300 text-[11px] font-extrabold text-[#92400E] flex items-center gap-1 shrink-0 whitespace-nowrap"
+              >
+                <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                <span>最小化</span>
+              </button>
+            </div>
+          )}
           <div className="relative flex-1 min-h-0 flex flex-col bg-white">
             <SurveyPlanMap
               points={mapPointsOverride ?? points}
@@ -2187,6 +2712,7 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
             {mapOverlaySlot}
           </div>
         </div>
+        )
       ) : compactNumericLayout ? (
         /* Compact No-Scroll Numeric Detail View (e.g. Radial Cross-Section) */
         <div className="flex-1 min-h-0 overflow-hidden px-2 py-1.5 flex flex-col gap-1.5 bg-[#F6F5F0]">
@@ -2412,17 +2938,29 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
             });
             const currentGrp = stGroups.find((g) => g.isCurrent);
             const currentObs = currentGrp ? currentGrp.observations : [];
-            const shownObs = numericObsScope === 'current' ? currentObs : observations;
+            const specialObs = observations.filter((o) => Boolean(o.offsetDetail));
+            const effectiveScope: 'current' | 'all' | 'special' =
+              numericObsScope === 'special' && specialObs.length > 0
+                ? 'special'
+                : numericObsScope === 'special'
+                ? 'current'
+                : numericObsScope;
+            const shownObs =
+              effectiveScope === 'special'
+                ? specialObs
+                : effectiveScope === 'current'
+                ? currentObs
+                : observations;
             if (observations.length === 0 && recentPoints.length === 0) return null;
             return (
               <div className="rounded-2xl bg-white border-2 border-amber-200 overflow-hidden shadow-xs">
                 <div className="px-3 py-2 bg-[#FEFCE8] border-b border-amber-200 flex flex-wrap items-center justify-between gap-1.5">
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1">
                     <button
                       type="button"
                       onClick={() => setNumericObsScope('current')}
                       className={`min-h-[28px] px-2 rounded-lg text-[10.5px] font-extrabold border ${
-                        numericObsScope === 'current'
+                        effectiveScope === 'current'
                           ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950'
                           : 'bg-white border-amber-200 text-slate-700'
                       }`}
@@ -2433,13 +2971,26 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
                       type="button"
                       onClick={() => setNumericObsScope('all')}
                       className={`min-h-[28px] px-2 rounded-lg text-[10.5px] font-extrabold border ${
-                        numericObsScope === 'all'
+                        effectiveScope === 'all'
                           ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950'
                           : 'bg-white border-amber-200 text-slate-700'
                       }`}
                     >
                       全器械点 {observations.length}件
                     </button>
+                    {specialObs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setNumericObsScope('special')}
+                        className={`min-h-[28px] px-2 rounded-lg text-[10.5px] font-extrabold border ${
+                          effectiveScope === 'special'
+                            ? 'bg-amber-500 border-amber-700 text-slate-950'
+                            : 'bg-amber-50 border-amber-300 text-[#92400E]'
+                        }`}
+                      >
+                        特殊観測 {specialObs.length}件
+                      </button>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -2453,13 +3004,18 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
 
                 {shownObs.length > 0 ? (
                   <div className="divide-y divide-amber-100">
-                    {shownObs.slice(0, 6).map((o) => {
+                    {(effectiveScope === 'special' ? shownObs : shownObs.slice(0, 6)).map((o) => {
                       const matchedPt = o.pointId ? points.find((p) => p.id === o.pointId) : undefined;
                       return (
-                        <div key={o.id} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
-                          <div className="min-w-0">
+                        <div key={o.id} className="px-3 py-2 flex items-start justify-between gap-2 text-xs">
+                          <div className="min-w-0 flex-1">
                             <div className="font-mono font-extrabold text-slate-950 flex flex-wrap items-center gap-1.5">
                               <span>{o.targetName}</span>
+                              {o.offsetDetail && effectiveScope === 'special' && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#FEF9C3] border border-[#CA8A04] text-[#92400E] text-[9.5px] font-sans font-extrabold">
+                                  {getOffsetMethodLabel(o.offsetDetail.method)}
+                                </span>
+                              )}
                               <span className="font-sans text-[10.5px] font-semibold text-slate-500">
                                 {o.code}
                               </span>
@@ -2479,6 +3035,21 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
                               {fmtCoord(o.y)}
                               {showElevation && <> · Z {fmtHeight(o.z)}</>}
                             </div>
+                            {o.offsetDetail &&
+                              (effectiveScope === 'special' ? (
+                                <OffsetDetailBody
+                                  detail={o.offsetDetail}
+                                  showElevation={showElevation}
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setNumericObsScope('special')}
+                                  className="mt-1 min-h-[26px] px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-300 text-[10px] font-sans font-extrabold text-[#92400E] inline-flex items-center gap-1 whitespace-nowrap"
+                                >
+                                  <span>特殊観測 · {getOffsetMethodLabel(o.offsetDetail.method)} (元座標)</span>
+                                </button>
+                              ))}
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
                             {matchedPt && (
@@ -2525,7 +3096,9 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
                   </div>
                 ) : (
                   <div className="px-3 py-4 text-center text-xs text-slate-500">
-                    {numericObsScope === 'current'
+                    {effectiveScope === 'special'
+                      ? '特殊観測データはありません'
+                      : effectiveScope === 'current'
                       ? `${station.stationName || 'この器械点'}での観測データはまだありません`
                       : '観測データはまだありません'}
                   </div>
@@ -2536,642 +3109,981 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
         </div>
       )}
 
-      {/* Special Observation Drawer (測定のみ / オフセット / 2点オフセット / 距離方向個別 / ポール) */}
-      {!hideSpecialObservation && showSpecialDrawer && (
-        <div className="absolute bottom-0 left-0 right-0 z-20 bg-[#FEFCE8]/98 border-t-2 border-[#EAB308] px-2.5 py-2 space-y-2 text-xs max-h-[46vh] overflow-y-auto shadow-xl">
-          <div className="flex flex-wrap items-center justify-between gap-1.5">
-            <div className="flex flex-wrap gap-1 bg-white p-1 rounded-2xl border border-amber-300 shadow-2xs">
+      {/* Special Observation Drawer (測定のみ / オフセット / 2点オフセット / 3点オフセット / 距離方向個別 / ポール) */}
+      {!hideSpecialObservation && showSpecialDrawer && (() => {
+        const specialTabLabel =
+          specialTab === 'measure_only'
+            ? '測定のみ'
+            : specialTab === 'offset'
+            ? 'オフセット'
+            : specialTab === 'two_pt_offset'
+            ? '2点オフセット'
+            : specialTab === 'three_pt_offset'
+            ? '3点オフセット'
+            : specialTab === 'split'
+            ? '距離方向個別'
+            : 'ポール';
+        const specialStepSummary =
+          specialTab === 'two_pt_offset'
+            ? `P1${twoPtA ? '✓' : '·'} P2${twoPtB ? '✓' : '·'}${twoPtResult ? ' → 記録可' : ''}`
+            : specialTab === 'three_pt_offset'
+            ? `P1${threePtA ? '✓' : '·'} P2${threePtB ? '✓' : '·'} P3${threePtC ? '✓' : '·'}${
+                threePtResult ? ` · 残差${threePtResult.maxResidualMm.toFixed(1)}mm` : ''
+              }`
+            : specialTab === 'split'
+            ? `方向${splitDir ? '✓' : '·'} 距離${splitDist ? '✓' : '·'}${
+                splitDir && splitDist ? ' → 記録可' : ''
+              }`
+            : specialTab === 'offset'
+            ? `${{out: '奥', in: '手前', left: '左', right: '右'}[offsetDir]} ${fmtDist(Math.abs(parseDecimalInput(offsetDistStr)))}m`
+            : specialTab === 'pole'
+            ? `縦${poleVertOffset >= 0 ? '+' : ''}${fmtDist(poleVertOffset)} / 横${poleHorizOffset >= 0 ? '+' : ''}${fmtDist(poleHorizOffset)}m`
+            : measureOnlyResult
+            ? `HD ${fmtDist(measureOnlyResult.hd)}m`
+            : '記録なし';
+        const handleClearSpecial = clearSpecialValues;
+
+        const isMapCollapsedInPlot = viewMode === 'plot' && specialMapCollapsed;
+        const useSplitFlex = viewMode === 'plot' && !specialMapCollapsed;
+
+        if (!isMapCollapsedInPlot && specialDrawerSize === 'min') {
+          return (
+            <div
+              className={
+                useSplitFlex
+                  ? 'shrink-0 bg-[#FEFCE8]/95 border-t-2 border-[#EAB308] px-2 py-1.5 flex items-center justify-between gap-2 shadow-sm'
+                  : 'absolute bottom-0 left-0 right-0 z-20 bg-[#FEFCE8]/95 backdrop-blur-sm border-t-2 border-[#EAB308] px-2 py-1.5 flex items-center justify-between gap-2 shadow-lg'
+              }
+            >
               <button
                 type="button"
-                onClick={() => setSpecialTab('measure_only')}
-                className={`px-2 py-1.5 rounded-xl border font-extrabold whitespace-nowrap text-[11px] flex items-center gap-1 ${
-                  specialTab === 'measure_only'
-                    ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 shadow-2xs'
-                    : 'border-transparent text-slate-700 hover:bg-amber-50'
-                }`}
+                onClick={() => setSpecialDrawerSize('normal')}
+                className="flex-1 min-w-0 min-h-[34px] px-2 rounded-lg bg-white/90 hover:bg-amber-50 border border-amber-300 flex items-center gap-1.5 text-left"
               >
-                <IconMeasureCrosshair className="w-4 h-4 shrink-0" />
-                <span>測定のみ</span>
+                <ChevronUp className="w-4 h-4 text-[#92400E] shrink-0" />
+                <span className="text-[11px] font-extrabold text-slate-950 whitespace-nowrap shrink-0">
+                  {specialTabLabel}
+                </span>
+                <span className="text-[10.5px] font-mono font-bold text-[#92400E] truncate tabular-nums">
+                  {specialStepSummary}
+                </span>
               </button>
               <button
                 type="button"
-                onClick={() => setSpecialTab('offset')}
-                className={`px-2 py-1.5 rounded-xl border font-extrabold whitespace-nowrap text-[11px] flex items-center gap-1 ${
-                  specialTab === 'offset'
-                    ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 shadow-2xs'
-                    : 'border-transparent text-slate-700 hover:bg-amber-50'
-                }`}
+                onClick={handleClearSpecial}
+                className="min-h-[34px] px-2.5 rounded-lg bg-white hover:bg-red-50 border border-amber-300 text-[10.5px] font-extrabold text-[#92400E] shrink-0 whitespace-nowrap"
               >
-                <IconOffsetTool className="w-4 h-4 shrink-0" />
-                <span>オフセット</span>
+                クリア
               </button>
               <button
                 type="button"
-                onClick={() => setSpecialTab('two_pt_offset')}
-                className={`px-2 py-1.5 rounded-xl border font-extrabold whitespace-nowrap text-[11px] flex items-center gap-1 ${
-                  specialTab === 'two_pt_offset'
-                    ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 shadow-2xs'
-                    : 'border-transparent text-slate-700 hover:bg-amber-50'
-                }`}
+                onClick={() => setSpecialDrawerSize('normal')}
+                aria-label="特殊観測パネルを展開"
+                className="min-h-[34px] px-2.5 rounded-lg bg-[#FACC15] hover:bg-[#EAB308] border border-[#CA8A04] text-[10.5px] font-extrabold text-slate-950 shrink-0 whitespace-nowrap flex items-center gap-1"
               >
-                <IconTwoPtOffset className="w-4 h-4 shrink-0" />
-                <span>2点オフセット</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSpecialTab('split')}
-                className={`px-2 py-1.5 rounded-xl border font-extrabold whitespace-nowrap text-[11px] flex items-center gap-1 ${
-                  specialTab === 'split'
-                    ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 shadow-2xs'
-                    : 'border-transparent text-slate-700 hover:bg-amber-50'
-                }`}
-              >
-                <IconSplitObs className="w-4 h-4 shrink-0" />
-                <span>距離方向個別</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSpecialTab('pole')}
-                className={`px-2 py-1.5 rounded-xl border font-extrabold whitespace-nowrap text-[11px] flex items-center gap-1 ${
-                  specialTab === 'pole'
-                    ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 shadow-2xs'
-                    : 'border-transparent text-slate-700 hover:bg-amber-50'
-                }`}
-              >
-                <IconPoleHeight className="w-4 h-4 shrink-0" />
-                <span>ポール</span>
+                <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+                <span>展開</span>
               </button>
             </div>
-            <button
-              type="button"
-              onClick={() => {
-                setMeasureOnlyResult(null);
-                setOffsetDir('out');
-                setOffsetDistStr('0');
-                setOffsetOut(0);
-                setOffsetRight(0);
-                setPoleVertOffsetStr('0');
-                setPoleHorizOffsetStr('0');
-                setSplitDir(null);
-                setSplitDist(null);
-                setTwoPtA(null);
-                setTwoPtB(null);
-              }}
-              className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-red-50 border border-amber-300 text-[11px] font-extrabold text-[#92400E]"
-            >
-              クリア
-            </button>
-          </div>
+          );
+        }
 
-          {specialTab === 'measure_only' ? (
-            <div className="space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold text-[#92400E]">
-                  記録せずに測定値・座標のみ確認します（点名・観測簿へ未保存）
-                </span>
-                {telemetry.isMeasuring ? (
-                  <button
-                    type="button"
-                    onClick={() => onCancelMeasure?.()}
-                    className="min-h-[38px] px-3 rounded-xl bg-red-600 hover:bg-red-700 active:bg-red-800 border-2 border-red-800 text-white font-extrabold text-xs whitespace-nowrap shrink-0 flex items-center gap-1.5 shadow-2xs"
-                  >
-                    <X className="w-4 h-4 shrink-0" />
-                    <span>測距中止</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => void handleMeasureOnly()}
-                    className="min-h-[38px] px-3 rounded-xl bg-[#FACC15] hover:bg-[#EAB308] border-2 border-[#CA8A04] text-slate-950 font-extrabold text-xs whitespace-nowrap shrink-0 flex items-center gap-1.5 shadow-2xs"
-                  >
-                    <IconMeasureCrosshair className="w-4 h-4 shrink-0" />
-                    <span>測定する（記録なし）</span>
-                  </button>
-                )}
-              </div>
+        const heightClass = isMapCollapsedInPlot
+          ? 'flex-1 min-h-0'
+          : useSplitFlex
+          ? specialDrawerSize === 'large'
+            ? 'shrink-0 max-h-[62%]'
+            : 'shrink-0 max-h-[46%]'
+          : specialDrawerSize === 'large'
+          ? 'max-h-[68vh] sm:max-h-[72vh]'
+          : 'max-h-[39vh] sm:max-h-[48vh]';
 
-              {measureOnlyResult ? (
-                <div className="rounded-xl bg-white border border-amber-300 p-2.5 space-y-1.5 font-mono tabular-nums">
-                  <div className="flex items-center justify-between text-[10.5px] font-sans border-b border-amber-100 pb-1">
-                    <span className="font-extrabold text-slate-700">
-                      未記録測定結果 · {measureOnlyResult.measuredAt}
+        const specialModeOptions: Array<{
+          id: 'measure_only' | 'offset' | 'two_pt_offset' | 'three_pt_offset' | 'split' | 'pole';
+          label: string;
+          desc: string;
+          icon: React.ReactNode;
+        }> = [
+          {
+            id: 'measure_only',
+            label: '測定のみ',
+            desc: '記録せずに測距値・座標のみ確認',
+            icon: <IconMeasureCrosshair className="w-4 h-4 shrink-0" />,
+          },
+          {
+            id: 'offset',
+            label: 'オフセット',
+            desc: '奥・手前・左・右に距離を補正',
+            icon: <IconOffsetTool className="w-4 h-4 shrink-0" />,
+          },
+          {
+            id: 'two_pt_offset',
+            label: '2点オフセット',
+            desc: 'P1→P2の延長・横オフセットで隠蔽点算出',
+            icon: <IconTwoPtOffset className="w-4 h-4 shrink-0" />,
+          },
+          {
+            id: 'three_pt_offset',
+            label: '3点オフセット',
+            desc: '3点の最小二乗直線で高精度に算出',
+            icon: <IconThreePtOffset className="w-4 h-4 shrink-0" />,
+          },
+          {
+            id: 'split',
+            label: '距離方向個別',
+            desc: '方向角と距離を別々に観測して合成',
+            icon: <IconSplitObs className="w-4 h-4 shrink-0" />,
+          },
+          {
+            id: 'pole',
+            label: 'ポール',
+            desc: '縦・横の偏心補正を加えて観測',
+            icon: <IconPoleHeight className="w-4 h-4 shrink-0" />,
+          },
+        ];
+        const activeModeOption =
+          specialModeOptions.find((m) => m.id === specialTab) ?? specialModeOptions[1];
+
+        return (
+          <div
+            className={
+              isMapCollapsedInPlot
+                ? `bg-[#FEFCE8] border-t-2 border-[#EAB308] px-2 py-1.5 space-y-1.5 text-xs ${heightClass} overflow-y-auto`
+                : useSplitFlex
+                ? `bg-[#FEFCE8] border-t-2 border-[#EAB308] px-2.5 py-2 space-y-2 text-xs ${heightClass} overflow-y-auto`
+                : `absolute bottom-0 left-0 right-0 z-20 bg-[#FEFCE8]/98 border-t-2 border-[#EAB308] px-2.5 py-2 space-y-2 text-xs ${heightClass} overflow-y-auto shadow-xl`
+            }
+          >
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowSpecialModeList((v) => !v)}
+                  aria-expanded={showSpecialModeList}
+                  className={`flex-1 min-w-0 px-2 rounded-xl bg-white hover:bg-amber-50 border border-[#CA8A04] flex items-center justify-between gap-2 text-left ${
+                    isMapCollapsedInPlot ? 'min-h-[34px]' : 'min-h-[38px]'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-[#FACC15] border border-[#CA8A04] text-slate-950 shrink-0">
+                      {activeModeOption.icon}
                     </span>
-                    <span className="font-mono font-bold text-[#92400E]">
-                      F{measureOnlyResult.face} ·{' '}
-                      {measureOnlyResult.edmMode === 'DR' ? 'ノンプリ' : measureOnlyResult.edmMode}
-                    </span>
+                    <div className="min-w-0 flex items-baseline gap-1.5">
+                      <span className="text-[11.5px] font-extrabold text-slate-950 whitespace-nowrap leading-tight">
+                        {activeModeOption.label}
+                      </span>
+                      <span className="text-[9.5px] font-mono font-bold text-[#92400E] truncate leading-tight tabular-nums">
+                        {specialStepSummary}
+                      </span>
+                    </div>
                   </div>
-                  <div className={`grid ${showElevation ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 text-center`}>
-                    <div className="rounded-lg bg-amber-50/70 border border-amber-200 px-1.5 py-1">
-                      <div className="font-sans text-[10px] font-bold text-slate-500">水平距離 HD</div>
-                      <div className="text-xs font-extrabold text-[#92400E]">
-                        {fmtDist(measureOnlyResult.hd)} m
-                      </div>
-                    </div>
-                    <div className="rounded-lg bg-amber-50/70 border border-amber-200 px-1.5 py-1">
-                      <div className="font-sans text-[10px] font-bold text-slate-500">斜距離 SD</div>
-                      <div className="text-xs font-extrabold text-slate-950">
-                        {fmtDist(measureOnlyResult.sd)} m
-                      </div>
-                    </div>
-                    {showElevation && (
-                      <div className="rounded-lg bg-amber-50/70 border border-amber-200 px-1.5 py-1">
-                        <div className="font-sans text-[10px] font-bold text-slate-500">高低差 VD</div>
-                        <div className="text-xs font-extrabold text-slate-950">
-                          {measureOnlyResult.vd >= 0 ? '+' : ''}
-                          {fmtHeight(measureOnlyResult.vd)} m
-                        </div>
-                      </div>
+                  <div className="flex items-center gap-0.5 shrink-0 text-[10px] font-extrabold text-[#92400E]">
+                    <span>切替</span>
+                    {showSpecialModeList ? (
+                      <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 shrink-0" />
                     )}
                   </div>
-                  <div className="grid grid-cols-2 gap-1.5 text-[11px] bg-slate-50 rounded-lg border border-slate-200 px-2.5 py-1">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="font-sans font-bold text-slate-500">HA</span>
-                      <span className="font-extrabold text-slate-900">
-                        {formatDMS(normalizeRad(measureOnlyResult.haRad))}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="font-sans font-bold text-slate-500">VA</span>
-                      <span className="font-extrabold text-slate-900">
-                        {formatDMS(normalizeRad(measureOnlyResult.vaRad))}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="text-[11px] font-bold text-slate-800 bg-[#FEFCE8] rounded-lg border border-amber-200 px-2.5 py-1 flex flex-wrap items-center justify-between gap-2">
-                    <span>X {fmtCoord(measureOnlyResult.x)}</span>
-                    <span>Y {fmtCoord(measureOnlyResult.y)}</span>
-                    {showElevation && <span>Z {fmtHeight(measureOnlyResult.z)}</span>}
-                  </div>
-                  {measureOnlyResult.twoFaceCheck && (
-                    <div
-                      className={`px-2 py-1 rounded text-[10.5px] font-bold border ${
-                        measureOnlyResult.twoFaceCheck.exceeded
-                          ? 'bg-red-50 border-red-300 text-red-700'
-                          : 'bg-emerald-50 border-emerald-300 text-emerald-700'
-                      }`}
-                    >
-                      正反較差: H {measureOnlyResult.twoFaceCheck.dHzSec}″ / V{' '}
-                      {measureOnlyResult.twoFaceCheck.dVaSec}″ / {measureOnlyResult.twoFaceCheck.dHdMm}mm
-                    </div>
+                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  {!isMapCollapsedInPlot && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSpecialDrawerSize((prev) => (prev === 'large' ? 'normal' : 'large'))
+                        }
+                        aria-label={specialDrawerSize === 'large' ? '標準サイズに戻す' : '図解を拡大表示'}
+                        title={specialDrawerSize === 'large' ? '標準' : '拡大'}
+                        className="min-h-[38px] min-w-[36px] px-1.5 rounded-xl bg-white hover:bg-amber-50 border border-amber-300 text-[#92400E] flex items-center justify-center"
+                      >
+                        {specialDrawerSize === 'large' ? (
+                          <Minimize2 className="w-3.5 h-3.5" />
+                        ) : (
+                          <Maximize2 className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowSpecialModeList(false);
+                          setSpecialDrawerSize('min');
+                        }}
+                        aria-label="特殊観測パネルを最小化して平面図を広く表示"
+                        title="最小化"
+                        className="min-h-[38px] px-2 rounded-xl bg-white hover:bg-amber-50 border border-amber-300 text-[11px] font-extrabold text-[#92400E] flex items-center gap-0.5 whitespace-nowrap"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                        <span className="hidden sm:inline">最小化</span>
+                      </button>
+                    </>
                   )}
+                  <button
+                    type="button"
+                    onClick={handleClearSpecial}
+                    className={`px-2 rounded-xl bg-white hover:bg-red-50 border border-amber-300 text-[10.5px] font-extrabold text-[#92400E] whitespace-nowrap ${
+                      isMapCollapsedInPlot ? 'min-h-[34px]' : 'min-h-[38px]'
+                    }`}
+                  >
+                    クリア
+                  </button>
                 </div>
-              ) : (
-                <div className="rounded-xl bg-white border border-amber-200 px-3 py-2.5 text-[11px] text-slate-600 text-center">
-                  「測定する（記録なし）」または下の「測定(記録無)」を押すと測距値と座標を表示します
+              </div>
+
+              {showSpecialModeList && (
+                <div
+                  role="listbox"
+                  aria-label="特殊観測モード一覧"
+                  className="rounded-xl bg-white border border-amber-300 divide-y divide-amber-100 shadow-sm overflow-hidden"
+                >
+                  {specialModeOptions.map((opt) => {
+                    const isActive = specialTab === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        onClick={() => {
+                          setSpecialTab(opt.id);
+                          setShowSpecialModeList(false);
+                        }}
+                        className={`w-full px-2.5 py-1 flex items-center justify-between gap-2 text-left transition-colors ${
+                          isMapCollapsedInPlot ? 'min-h-[36px]' : 'min-h-[42px]'
+                        } ${
+                          isActive
+                            ? 'bg-[#FEF9C3] text-slate-950'
+                            : 'bg-white text-slate-800 hover:bg-amber-50/70'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`inline-flex items-center justify-center w-6 h-6 rounded-md border shrink-0 ${
+                              isActive
+                                ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950'
+                                : 'bg-amber-50 border-amber-200 text-[#92400E]'
+                            }`}
+                          >
+                            {opt.icon}
+                          </span>
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-extrabold text-slate-950 leading-tight">
+                              {opt.label}
+                            </div>
+                            <div className="text-[9.5px] text-slate-600 truncate leading-tight">
+                              {opt.desc}
+                            </div>
+                          </div>
+                        </div>
+                        {isActive && (
+                          <Check className="w-4 h-4 text-[#92400E] shrink-0" />
+                        )}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
             </div>
-          ) : specialTab === 'offset' ? (
-            <div className="space-y-2">
-              <div className="grid grid-cols-4 gap-1.5">
-                {(
-                  [
-                    {id: 'out', label: '奥'},
-                    {id: 'in', label: '手前'},
-                    {id: 'left', label: '左'},
-                    {id: 'right', label: '右'},
-                  ] as const
-                ).map((item) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => applyOffsetSelection(item.id, offsetDistStr)}
-                    className={`min-h-[34px] rounded-lg border font-bold text-xs flex items-center justify-center gap-1 ${
-                      offsetDir === item.id
-                        ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 font-extrabold'
-                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
-                    }`}
-                  >
-                    <span>{item.label}</span>
-                  </button>
-                ))}
-              </div>
-              <div className="flex items-center gap-2">
-                <label className="text-[11px] text-slate-600 font-bold shrink-0">
-                  オフセット距離 (m)
-                </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={offsetDistStr}
-                  onChange={(e) => applyOffsetSelection(offsetDir, e.target.value)}
-                  className="flex-1 h-9 px-2.5 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right"
-                />
-              </div>
-            </div>
-          ) : specialTab === 'two_pt_offset' ? (
-            <div className="space-y-2">
-              <div className="grid grid-cols-2 gap-1.5">
-                <button
-                  type="button"
-                  disabled={telemetry.isMeasuring}
-                  onClick={() => handleCaptureTwoPtPoint(1)}
-                  className={`min-h-[42px] px-2.5 py-1 rounded-lg border font-bold text-left disabled:opacity-50 ${
-                    twoPtA
-                      ? 'bg-[#FEF9C3] border-[#CA8A04] text-slate-950'
-                      : 'bg-white border-slate-300 text-slate-800 hover:bg-amber-50'
-                  }`}
-                >
-                  <div className="text-[10px] text-[#92400E] font-extrabold">
-                    ① 第1点 (P1) を観測
-                  </div>
-                  <div className="font-mono text-[10.5px] font-bold truncate">
-                    {twoPtA
-                      ? `X ${fmtCoord(twoPtA.x)} · Y ${fmtCoord(twoPtA.y)}`
-                      : 'クリックで測距取得'}
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  disabled={telemetry.isMeasuring}
-                  onClick={() => handleCaptureTwoPtPoint(2)}
-                  className={`min-h-[42px] px-2.5 py-1 rounded-lg border font-bold text-left disabled:opacity-50 ${
-                    twoPtB
-                      ? 'bg-[#FEF9C3] border-[#CA8A04] text-slate-950'
-                      : 'bg-white border-slate-300 text-slate-800 hover:bg-amber-50'
-                  }`}
-                >
-                  <div className="text-[10px] text-[#92400E] font-extrabold">
-                    ② 第2点 (P2) を観測
-                  </div>
-                  <div className="font-mono text-[10.5px] font-bold truncate">
-                    {twoPtB
-                      ? `X ${fmtCoord(twoPtB.x)} · Y ${fmtCoord(twoPtB.y)}`
-                      : 'クリックで測距取得'}
-                  </div>
-                </button>
-              </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <div className="flex gap-1 bg-slate-200 p-0.5 rounded-lg border border-slate-300">
-                  <button
-                    type="button"
-                    onClick={() => setTwoPtOriginMode('from_p2')}
-                    className={`flex-1 py-1 rounded text-[10.5px] font-bold ${
-                      twoPtOriginMode === 'from_p2'
-                        ? 'bg-[#FACC15] text-slate-950 font-extrabold'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    P2から延長
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTwoPtOriginMode('from_p1')}
-                    className={`flex-1 py-1 rounded text-[10.5px] font-bold ${
-                      twoPtOriginMode === 'from_p1'
-                        ? 'bg-[#FACC15] text-slate-950 font-extrabold'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    P1から距離
-                  </button>
+            {specialTab === 'measure_only' ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-[#92400E]">
+                    記録せずに測定値・座標のみ確認します（点名・観測簿へ未保存）
+                  </span>
+                  {telemetry.isMeasuring ? (
+                    <button
+                      type="button"
+                      onClick={() => onCancelMeasure?.()}
+                      className="min-h-[38px] px-3 rounded-xl bg-red-600 hover:bg-red-700 active:bg-red-800 border-2 border-red-800 text-white font-extrabold text-xs whitespace-nowrap shrink-0 flex items-center gap-1.5"
+                    >
+                      <X className="w-4 h-4 shrink-0" />
+                      <span>測距中止</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleMeasureOnly()}
+                      className="min-h-[38px] px-3 rounded-xl bg-[#FACC15] hover:bg-[#EAB308] border-2 border-[#CA8A04] text-slate-950 font-extrabold text-xs whitespace-nowrap shrink-0 flex items-center gap-1.5"
+                    >
+                      <IconMeasureCrosshair className="w-4 h-4 shrink-0" />
+                      <span>測定する（記録なし）</span>
+                    </button>
+                  )}
                 </div>
-                <div className="flex gap-1 bg-slate-200 p-0.5 rounded-lg border border-slate-300">
-                  <button
-                    type="button"
-                    onClick={() => setTwoPtHeightMode('3d_line')}
-                    className={`flex-1 py-1 rounded text-[10.5px] font-bold ${
-                      twoPtHeightMode === '3d_line'
-                        ? 'bg-[#FACC15] text-slate-950 font-extrabold'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    3D直線(ポール)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setTwoPtHeightMode('p2_z')}
-                    className={`flex-1 py-1 rounded text-[10.5px] font-bold ${
-                      twoPtHeightMode === 'p2_z'
-                        ? 'bg-[#FACC15] text-slate-950 font-extrabold'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    P2標高維持
-                  </button>
-                </div>
-              </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <div>
-                  <label className="block text-[10px] text-slate-600 font-bold mb-0.5">
-                    P1→P2方向距離 (m)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={twoPtDistStr}
-                    onChange={(e) => setTwoPtDistStr(e.target.value)}
-                    className="w-full h-8 px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] text-slate-600 font-bold mb-0.5">
-                    横オフセット (+右/-左 m)
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="decimal"
-                    value={twoPtSideStr}
-                    onChange={(e) => setTwoPtSideStr(e.target.value)}
-                    className="w-full h-8 px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right"
-                  />
-                </div>
-              </div>
-
-              {/* Dynamic visual diagram for 2-point offset */}
-              {(() => {
-                const distVal = parseFloat(twoPtDistStr) || 0;
-                const sideVal = parseFloat(twoPtSideStr) || 0;
-                const isFromP2 = twoPtOriginMode === 'from_p2';
-                const p1x = 58;
-                const p1y = 76;
-                const p2x = 166;
-                const p2y = 76;
-                const baseOriginX = isFromP2 ? p2x : p1x;
-                // Schematic shift along P1->P2 axis (clamped so it always stays inside viewBox)
-                const extPxRaw =
-                  distVal === 0 ? 0 : Math.sign(distVal) * Math.min(72, Math.max(26, Math.abs(distVal) * 24));
-                const extX = Math.max(28, Math.min(278, baseOriginX + extPxRaw));
-                const extY = p1y;
-                // Japanese surveying: +right is below the P1->P2 vector pointing right (+X screen), -left is above
-                const sidePxRaw =
-                  sideVal === 0 ? 0 : Math.sign(sideVal) * Math.min(40, Math.max(20, Math.abs(sideVal) * 20));
-                const calcX = extX;
-                const calcY = Math.max(22, Math.min(118, extY + sidePxRaw));
-                const distLabel = `${distVal >= 0 ? '+' : ''}${fmtDist(distVal)}m`;
-                const sideLabel =
-                  sideVal === 0
-                    ? '横 0m'
-                    : `${sideVal > 0 ? '右' : '左'} ${fmtDist(Math.abs(sideVal))}m`;
-                const baseSpanLabel =
-                  twoPtA && twoPtB ? `${fmtDist(twoPtSpanHd)}m` : '基準線';
-                return (
-                  <div className="rounded-xl border border-amber-200 bg-white overflow-hidden shadow-2xs">
-                    <div className="px-2 py-0.5 bg-amber-50/70 border-b border-amber-100 flex items-center justify-between text-[10px] font-bold text-amber-900">
-                      <span>2点オフセット図解 ({isFromP2 ? 'P2から延長' : 'P1から距離'})</span>
-                      <span className="text-slate-500 font-normal">進行方向 P1→P2 基準 (上=左 / 下=右)</span>
+                {measureOnlyResult ? (
+                  <div className="rounded-xl bg-white border border-amber-300 p-2.5 space-y-1.5 font-mono tabular-nums">
+                    <div className="flex items-center justify-between text-[10.5px] font-sans border-b border-amber-100 pb-1">
+                      <span className="font-extrabold text-slate-700">
+                        未記録測定結果 · {measureOnlyResult.measuredAt}
+                      </span>
+                      <span className="font-mono font-bold text-[#92400E]">
+                        F{measureOnlyResult.face} ·{' '}
+                        {measureOnlyResult.edmMode === 'DR' ? 'ノンプリ' : measureOnlyResult.edmMode}
+                      </span>
                     </div>
-                    <svg viewBox="0 0 320 132" className="w-full h-[116px] block">
-                      <defs>
-                        <marker id="twoPtArrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
-                          <path d="M0,0 L7,3.5 L0,7 Z" fill="#0284C7" />
-                        </marker>
-                        <marker id="twoPtExtArrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-                          <path d="M0,0 L6,3 L0,6 Z" fill="#D97706" />
-                        </marker>
-                        <marker id="twoPtSideArrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-                          <path d="M0,0 L6,3 L0,6 Z" fill="#DC2626" />
-                        </marker>
-                      </defs>
-                      {/* Subtle grid */}
-                      <line x1="0" y1="76" x2="320" y2="76" stroke="#E2E8F0" strokeWidth="1" strokeDasharray="3 3" />
-                      {/* Direction hints */}
-                      <text x="14" y="18" fontSize="9.5" fontWeight="700" fill="#64748B">左 (−)</text>
-                      <text x="14" y="122" fontSize="9.5" fontWeight="700" fill="#64748B">右 (+)</text>
-                      <text x="306" y="70" textAnchor="end" fontSize="9" fontWeight="700" fill="#94A3B8">延長+</text>
-                      {/* Baseline P1 -> P2 */}
-                      <line
-                        x1={p1x}
-                        y1={p1y}
-                        x2={p2x - 8}
-                        y2={p2y}
-                        stroke="#0284C7"
-                        strokeWidth="3"
-                        markerEnd="url(#twoPtArrow)"
-                      />
-                      <text
-                        x={(p1x + p2x) / 2}
-                        y={p1y - 8}
-                        textAnchor="middle"
-                        fontSize="10"
-                        fontWeight="800"
-                        fill="#0369A1"
-                      >
-                        {baseSpanLabel}
-                      </text>
-                      {/* Extension segment along P1->P2 */}
-                      {Math.abs(extX - baseOriginX) > 2 && (
-                        <>
-                          <line
-                            x1={baseOriginX}
-                            y1={p1y}
-                            x2={extX}
-                            y2={extY}
-                            stroke="#D97706"
-                            strokeWidth="2.4"
-                            strokeDasharray="5 3"
-                            markerEnd="url(#twoPtExtArrow)"
-                          />
-                          <rect
-                            x={(baseOriginX + extX) / 2 - 26}
-                            y={sideVal >= 0 ? p1y - 23 : p1y + 7}
-                            width="52"
-                            height="15"
-                            rx="3.5"
-                            fill="#FEF3C7"
-                            stroke="#F59E0B"
-                            strokeWidth="0.9"
-                          />
-                          <text
-                            x={(baseOriginX + extX) / 2}
-                            y={sideVal >= 0 ? p1y - 12 : p1y + 18}
-                            textAnchor="middle"
-                            fontSize="9.5"
-                            fontWeight="800"
-                            fontFamily='"JetBrains Mono", monospace'
-                            fill="#92400E"
-                          >
-                            {distLabel}
-                          </text>
-                        </>
+                    <div className={`grid ${showElevation ? 'grid-cols-3' : 'grid-cols-2'} gap-1.5 text-center`}>
+                      <div className="rounded-lg bg-amber-50/70 border border-amber-200 px-1.5 py-1">
+                        <div className="font-sans text-[10px] font-bold text-slate-500">水平距離 HD</div>
+                        <div className="text-xs font-extrabold text-[#92400E]">
+                          {fmtDist(measureOnlyResult.hd)} m
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-amber-50/70 border border-amber-200 px-1.5 py-1">
+                        <div className="font-sans text-[10px] font-bold text-slate-500">斜距離 SD</div>
+                        <div className="text-xs font-extrabold text-slate-950">
+                          {fmtDist(measureOnlyResult.sd)} m
+                        </div>
+                      </div>
+                      {showElevation && (
+                        <div className="rounded-lg bg-amber-50/70 border border-amber-200 px-1.5 py-1">
+                          <div className="font-sans text-[10px] font-bold text-slate-500">高低差 VD</div>
+                          <div className="text-xs font-extrabold text-slate-950">
+                            {measureOnlyResult.vd >= 0 ? '+' : ''}
+                            {fmtHeight(measureOnlyResult.vd)} m
+                          </div>
+                        </div>
                       )}
-                      {/* Right-angle marker + side offset */}
-                      {Math.abs(calcY - extY) > 2 && (
-                        <>
-                          <path
-                            d={`M${extX - 7},${extY} L${extX - 7},${extY + (calcY > extY ? 7 : -7)} L${extX},${extY + (calcY > extY ? 7 : -7)}`}
-                            fill="none"
-                            stroke="#DC2626"
-                            strokeWidth="1.2"
-                          />
-                          <line
-                            x1={extX}
-                            y1={extY}
-                            x2={calcX}
-                            y2={calcY}
-                            stroke="#DC2626"
-                            strokeWidth="2.4"
-                            strokeDasharray="4 3"
-                            markerEnd="url(#twoPtSideArrow)"
-                          />
-                          <rect
-                            x={calcX + 7}
-                            y={(extY + calcY) / 2 - 8}
-                            width="54"
-                            height="16"
-                            rx="3.5"
-                            fill="#FEE2E2"
-                            stroke="#EF4444"
-                            strokeWidth="0.9"
-                          />
-                          <text
-                            x={calcX + 34}
-                            y={(extY + calcY) / 2 + 3.5}
-                            textAnchor="middle"
-                            fontSize="9.2"
-                            fontWeight="800"
-                            fontFamily='"JetBrains Mono", monospace'
-                            fill="#991B1B"
-                          >
-                            {sideLabel}
-                          </text>
-                        </>
-                      )}
-                      {/* P1 node */}
-                      <circle cx={p1x} cy={p1y} r={isFromP2 ? 6.5 : 8} fill={twoPtA ? '#0284C7' : '#94A3B8'} stroke="#FFFFFF" strokeWidth="2" />
-                      <text x={p1x} y={p1y + 20} textAnchor="middle" fontSize="11" fontWeight="900" fill="#0F172A">
-                        P1{!isFromP2 ? '(起点)' : ''}
-                      </text>
-                      {/* P2 node */}
-                      <circle cx={p2x} cy={p2y} r={isFromP2 ? 8 : 6.5} fill={twoPtB ? '#16A34A' : '#94A3B8'} stroke="#FFFFFF" strokeWidth="2" />
-                      <text x={p2x} y={p2y + 20} textAnchor="middle" fontSize="11" fontWeight="900" fill="#0F172A">
-                        P2{isFromP2 ? '(起点)' : ''}
-                      </text>
-                      {/* Calculated Target node */}
-                      <circle cx={calcX} cy={calcY} r="7.5" fill="#DC2626" stroke="#FFFFFF" strokeWidth="2" />
-                      <circle cx={calcX} cy={calcY} r="2.5" fill="#FFFFFF" />
-                      <text
-                        x={calcX}
-                        y={calcY < extY ? calcY - 11 : calcY + 18}
-                        textAnchor="middle"
-                        fontSize="10.5"
-                        fontWeight="900"
-                        fill="#991B1B"
-                      >
-                        記録点
-                      </text>
-                    </svg>
-                  </div>
-                );
-              })()}
-
-              <div className="rounded-lg bg-white border border-amber-300 px-2.5 py-1.5 flex items-center justify-between gap-2">
-                <div className="min-w-0 font-mono text-[10.5px] text-slate-700 space-y-0.5">
-                  <div>
-                    P1-P2距離:{' '}
-                    <strong className="text-slate-950">
-                      {twoPtA && twoPtB
-                        ? `${fmtDist(twoPtSpanSd)}m (水平 ${fmtDist(twoPtSpanHd)}m)`
-                        : '---'}
-                    </strong>
-                  </div>
-                  <div className="truncate text-[#92400E] font-bold">
-                    {twoPtResult
-                      ? `算出: X ${fmtCoord(twoPtResult.x)} · Y ${fmtCoord(twoPtResult.y)}${
-                          showElevation ? ` · Z ${fmtHeight(twoPtResult.z)}` : ''
-                        }`
-                      : twoPtA && twoPtB
-                      ? '2点間が近すぎます (5mm以上)'
-                      : 'P1とP2を観測すると算出されます'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  disabled={!twoPtResult || telemetry.isMeasuring}
-                  onClick={handleTwoPtRecordDirect}
-                  className="min-h-[34px] px-2.5 rounded-lg bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-40 border border-[#CA8A04] text-slate-950 font-extrabold text-[11px] shrink-0 whitespace-nowrap"
-                >
-                  算出点で記録
-                </button>
-              </div>
-            </div>
-          ) : specialTab === 'pole' ? (
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="block text-[10px] text-slate-600 font-bold mb-0.5">
-                  縦方向 上(+) / 下(-) m
-                </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={poleVertOffsetStr}
-                  onChange={(e) => setPoleVertOffsetStr(e.target.value)}
-                  className="w-full h-9 px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right"
-                />
-              </div>
-              <div>
-                <label className="block text-[10px] text-slate-600 font-bold mb-0.5">
-                  横方向 右(+) / 左(-) m
-                </label>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  value={poleHorizOffsetStr}
-                  onChange={(e) => setPoleHorizOffsetStr(e.target.value)}
-                  className="w-full h-9 px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right"
-                />
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-2">
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={handleCaptureSplitDirection}
-                  className={`min-h-[42px] px-2 rounded-lg border font-bold text-left ${
-                    splitDir
-                      ? 'bg-[#FEF9C3] border-[#CA8A04] text-[#92400E]'
-                      : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
-                  }`}
-                >
-                  <div className="text-[10px] text-slate-500">① 方向取得</div>
-                  <div className="font-mono text-[11px] font-extrabold truncate">
-                    {splitDir ? `H ${formatDMS(normalizeRad(splitDir.haRad))}` : '角度を保持'}
-                  </div>
-                </button>
-                {telemetry.isMeasuring ? (
-                  <button
-                    type="button"
-                    onClick={() => onCancelMeasure?.()}
-                    className="min-h-[42px] px-2 rounded-lg border-2 border-red-800 bg-red-600 hover:bg-red-700 text-white font-bold text-left"
-                  >
-                    <div className="text-[10px] text-red-100">② 距離取得</div>
-                    <div className="font-mono text-[11px] font-extrabold truncate">
-                      測距を中止する
                     </div>
-                  </button>
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px] bg-slate-50 rounded-lg border border-slate-200 px-2.5 py-1">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-sans font-bold text-slate-500">HA</span>
+                        <span className="font-extrabold text-slate-900">
+                          {formatDMS(normalizeRad(measureOnlyResult.haRad))}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="font-sans font-bold text-slate-500">VA</span>
+                        <span className="font-extrabold text-slate-900">
+                          {formatDMS(normalizeRad(measureOnlyResult.vaRad))}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="text-[11px] font-bold text-slate-800 bg-[#FEFCE8] rounded-lg border border-amber-200 px-2.5 py-1 flex flex-wrap items-center justify-between gap-2">
+                      <span>X {fmtCoord(measureOnlyResult.x)}</span>
+                      <span>Y {fmtCoord(measureOnlyResult.y)}</span>
+                      {showElevation && <span>Z {fmtHeight(measureOnlyResult.z)}</span>}
+                    </div>
+                    {measureOnlyResult.twoFaceCheck && (
+                      <div
+                        className={`px-2 py-1 rounded text-[10.5px] font-bold border ${
+                          measureOnlyResult.twoFaceCheck.exceeded
+                            ? 'bg-red-50 border-red-300 text-red-700'
+                            : 'bg-emerald-50 border-emerald-300 text-emerald-700'
+                        }`}
+                      >
+                        正反較差: H {measureOnlyResult.twoFaceCheck.dHzSec}″ / V{' '}
+                        {measureOnlyResult.twoFaceCheck.dVaSec}″ / {measureOnlyResult.twoFaceCheck.dHdMm}mm
+                      </div>
+                    )}
+                  </div>
                 ) : (
+                  <div className="rounded-xl bg-white border border-amber-200 px-3 py-2.5 text-[11px] text-slate-600 text-center">
+                    「測定する（記録なし）」または下の「測定(記録無)」を押すと測距値と座標を表示します
+                  </div>
+                )}
+              </div>
+            ) : specialTab === 'offset' ? (
+              <div className={isMapCollapsedInPlot ? 'space-y-1.5' : 'space-y-2'}>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      {id: 'out', label: '奥'},
+                      {id: 'in', label: '手前'},
+                      {id: 'left', label: '左'},
+                      {id: 'right', label: '右'},
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => applyOffsetSelection(item.id, offsetDistStr)}
+                      className={`${
+                        isMapCollapsedInPlot ? 'min-h-[34px]' : 'min-h-[38px]'
+                      } rounded-lg border font-bold text-xs flex items-center justify-center gap-1 ${
+                        offsetDir === item.id
+                          ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 font-extrabold'
+                          : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>{item.label}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <label className="text-[11px] text-slate-600 font-bold shrink-0">
+                    オフセット距離 (m)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={offsetDistStr}
+                    onChange={(e) => applyOffsetSelection(offsetDir, e.target.value)}
+                    className={`flex-1 ${
+                      isMapCollapsedInPlot ? 'h-8' : 'h-9'
+                    } px-2.5 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right tabular-nums`}
+                  />
+                </div>
+                <SingleOffsetDiagram
+                  dir={offsetDir}
+                  distVal={parseDecimalInput(offsetDistStr)}
+                  compact={isMapCollapsedInPlot}
+                />
+                <div className="rounded-lg bg-white border border-amber-300 px-2 py-1 flex items-center justify-between gap-2">
+                  <div className="min-w-0 font-mono text-[10px] text-slate-700 truncate tabular-nums">
+                    補正:{' '}
+                    <strong className="text-[#92400E]">
+                      {{out: '奥', in: '手前', left: '左', right: '右'}[offsetDir]}{' '}
+                      {fmtDist(Math.abs(parseDecimalInput(offsetDistStr)))}m
+                    </strong>
+                    {obsMode === 'HV' && hasActiveOffset && (
+                      <span className="ml-1 font-sans text-slate-500">(測距SD自動)</span>
+                    )}
+                  </div>
                   <button
                     type="button"
-                    onClick={handleCaptureSplitDistance}
-                    className={`min-h-[42px] px-2 rounded-lg border font-bold text-left ${
-                      splitDist
-                        ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
+                    disabled={telemetry.isMeasuring}
+                    onClick={() => void handleMeasureClick()}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-40 border border-[#CA8A04] text-slate-950 font-extrabold text-[11px] shrink-0 whitespace-nowrap"
+                  >
+                    観測・記録
+                  </button>
+                </div>
+              </div>
+            ) : specialTab === 'two_pt_offset' ? (
+              <div className={isMapCollapsedInPlot ? 'space-y-1.5' : 'space-y-2'}>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={telemetry.isMeasuring}
+                    onClick={() => handleCaptureTwoPtPoint(1)}
+                    className={`${
+                      isMapCollapsedInPlot ? 'min-h-[36px] px-2 py-0.5' : 'min-h-[44px] px-2.5 py-1'
+                    } rounded-lg border font-bold text-left disabled:opacity-50 ${
+                      twoPtA
+                        ? 'bg-[#FEF9C3] border-[#CA8A04] text-slate-950'
+                        : 'bg-white border-slate-300 text-slate-800 hover:bg-amber-50'
+                    }`}
+                  >
+                    <div className="text-[9.5px] text-[#92400E] font-extrabold leading-tight">
+                      ① 第1点 (P1) {twoPtA ? '✓ 再観測可' : ''}
+                    </div>
+                    <div className="font-mono text-[10px] font-bold truncate tabular-nums leading-tight">
+                      {twoPtA
+                        ? `X ${fmtCoord(twoPtA.x)} · Y ${fmtCoord(twoPtA.y)}`
+                        : '「1点目」またはここをタップ'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={telemetry.isMeasuring}
+                    onClick={() => handleCaptureTwoPtPoint(2)}
+                    className={`${
+                      isMapCollapsedInPlot ? 'min-h-[36px] px-2 py-0.5' : 'min-h-[44px] px-2.5 py-1'
+                    } rounded-lg border font-bold text-left disabled:opacity-50 ${
+                      twoPtB
+                        ? 'bg-[#FEF9C3] border-[#CA8A04] text-slate-950'
+                        : 'bg-white border-slate-300 text-slate-800 hover:bg-amber-50'
+                    }`}
+                  >
+                    <div className="text-[9.5px] text-[#92400E] font-extrabold leading-tight">
+                      ② 第2点 (P2) {twoPtB ? '✓ 再観測可' : ''}
+                    </div>
+                    <div className="font-mono text-[10px] font-bold truncate tabular-nums leading-tight">
+                      {twoPtB
+                        ? `X ${fmtCoord(twoPtB.x)} · Y ${fmtCoord(twoPtB.y)}`
+                        : '「2点目」またはここをタップ'}
+                    </div>
+                  </button>
+                </div>
+
+                {(twoPtA || twoPtB) && (
+                  <div className="rounded-lg bg-white border border-amber-200 px-2 py-1 space-y-0.5 font-mono text-[9.5px] leading-tight tabular-nums">
+                    {(
+                      [
+                        {label: 'P1', pt: twoPtA},
+                        {label: 'P2', pt: twoPtB},
+                      ] as const
+                    )
+                      .filter((item) => item.pt !== null)
+                      .map(({label, pt}) => (
+                        <div
+                          key={label}
+                          className="flex items-center justify-between gap-1.5 text-slate-800 truncate"
+                        >
+                          <span className="font-sans font-extrabold text-[#92400E] shrink-0">
+                            {label}
+                          </span>
+                          <span className="font-semibold text-slate-950 truncate">
+                            X {fmtCoord(pt!.x)} Y {fmtCoord(pt!.y)}
+                            {showElevation ? ` Z ${fmtHeight(pt!.z)}` : ''}
+                          </span>
+                          <span className="text-slate-500 shrink-0">SD {fmtDist(pt!.sd)}</span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div className="flex gap-1 bg-slate-200 p-0.5 rounded-lg border border-slate-300">
+                    <button
+                      type="button"
+                      onClick={() => setTwoPtOriginMode('from_p2')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        twoPtOriginMode === 'from_p2'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      P2から延長
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTwoPtOriginMode('from_p1')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        twoPtOriginMode === 'from_p1'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      P1から距離
+                    </button>
+                  </div>
+                  <div className="flex gap-1 bg-slate-200 p-0.5 rounded-lg border border-slate-300">
+                    <button
+                      type="button"
+                      onClick={() => setTwoPtHeightMode('3d_line')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        twoPtHeightMode === '3d_line'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      3D直線
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTwoPtHeightMode('p2_z')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        twoPtHeightMode === 'p2_z'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      2D(P2標高)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label className="block text-[9.5px] text-slate-600 font-bold mb-0.5 leading-none">
+                      P1→P2方向距離 (m)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={twoPtDistStr}
+                      onChange={(e) => setTwoPtDistStr(e.target.value)}
+                      className={`w-full ${
+                        isMapCollapsedInPlot ? 'h-8 text-[11.5px]' : 'h-9'
+                      } px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right tabular-nums`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[9.5px] text-slate-600 font-bold mb-0.5 leading-none">
+                      横オフセット (+右/-左 m)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={twoPtSideStr}
+                      onChange={(e) => setTwoPtSideStr(e.target.value)}
+                      className={`w-full ${
+                        isMapCollapsedInPlot ? 'h-8 text-[11.5px]' : 'h-9'
+                      } px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right tabular-nums`}
+                    />
+                  </div>
+                </div>
+
+                <TwoPtOffsetDiagram
+                  p1={twoPtA}
+                  p2={twoPtB}
+                  originMode={twoPtOriginMode}
+                  heightMode={twoPtHeightMode}
+                  distVal={twoPtLongDist}
+                  sideVal={twoPtLatDist}
+                  spanHd={twoPtSpanHd}
+                  spanSd={twoPtSpanSd}
+                  compact={isMapCollapsedInPlot}
+                />
+
+                <div className="rounded-lg bg-white border border-amber-300 px-2 py-1 flex items-center justify-between gap-2">
+                  <div className="min-w-0 font-mono text-[10px] text-slate-700 leading-tight tabular-nums">
+                    <div>
+                      P1-P2:{' '}
+                      <strong className="text-slate-950">
+                        {twoPtA && twoPtB
+                          ? `斜${fmtDist(twoPtSpanSd)} / 水平${fmtDist(twoPtSpanHd)}m`
+                          : '---'}
+                      </strong>
+                    </div>
+                    <div className="truncate text-[#92400E] font-bold">
+                      {twoPtResult
+                        ? `X ${fmtCoord(twoPtResult.x)} Y ${fmtCoord(twoPtResult.y)}${
+                            showElevation ? ` Z ${fmtHeight(twoPtResult.z)}` : ''
+                          }`
+                        : twoPtA && twoPtB
+                        ? '2点間が近すぎます (5mm以上)'
+                        : '1点目 → 2点目 → 記録'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!twoPtResult || telemetry.isMeasuring}
+                    onClick={handleTwoPtRecordDirect}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-40 border border-[#CA8A04] text-slate-950 font-extrabold text-[11px] shrink-0 whitespace-nowrap"
+                  >
+                    記録
+                  </button>
+                </div>
+              </div>
+            ) : specialTab === 'three_pt_offset' ? (
+              <div className={isMapCollapsedInPlot ? 'space-y-1.5' : 'space-y-2'}>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      {slot: 1 as const, pt: threePtA, label: '① P1'},
+                      {slot: 2 as const, pt: threePtB, label: '② P2'},
+                      {slot: 3 as const, pt: threePtC, label: '③ P3'},
+                    ]
+                  ).map(({slot, pt, label}) => (
+                    <button
+                      key={slot}
+                      type="button"
+                      disabled={telemetry.isMeasuring}
+                      onClick={() => handleCaptureThreePtPoint(slot)}
+                      className={`${
+                        isMapCollapsedInPlot ? 'min-h-[36px] px-1.5 py-0.5' : 'min-h-[44px] px-2 py-1'
+                      } rounded-lg border font-bold text-left disabled:opacity-50 ${
+                        pt
+                          ? 'bg-[#ECFDF5] border-emerald-500 text-slate-950'
+                          : 'bg-white border-slate-300 text-slate-800 hover:bg-amber-50'
+                      }`}
+                    >
+                      <div className="text-[9.5px] text-[#0F766E] font-extrabold leading-tight">
+                        {label} {pt ? '✓' : ''}
+                      </div>
+                      <div className="font-mono text-[9.5px] font-bold truncate tabular-nums leading-tight">
+                        {pt ? `${fmtDist(pt.sd)}m` : '未観測'}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                {(threePtA || threePtB || threePtC) && (
+                  <div className="rounded-lg bg-white border border-emerald-200 px-2 py-1 space-y-0.5 font-mono text-[9.5px] leading-tight tabular-nums">
+                    {(
+                      [
+                        {label: 'P1', pt: threePtA, res: threePtResult?.residualsMm[0]},
+                        {label: 'P2', pt: threePtB, res: threePtResult?.residualsMm[1]},
+                        {label: 'P3', pt: threePtC, res: threePtResult?.residualsMm[2]},
+                      ] as const
+                    )
+                      .filter((item) => item.pt !== null)
+                      .map(({label, pt, res}) => (
+                        <div
+                          key={label}
+                          className="flex items-center justify-between gap-1 text-slate-800 truncate"
+                        >
+                          <span className="font-sans font-extrabold text-[#0F766E] shrink-0">
+                            {label}
+                          </span>
+                          <span className="font-semibold text-slate-950 truncate">
+                            X {fmtCoord(pt!.x)} Y {fmtCoord(pt!.y)}
+                            {showElevation ? ` Z ${fmtHeight(pt!.z)}` : ''}
+                          </span>
+                          <span className="text-slate-500 shrink-0">
+                            {res !== undefined ? `${res.toFixed(1)}mm` : `SD${fmtDist(pt!.sd)}`}
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div className="flex gap-1 bg-slate-200 p-0.5 rounded-lg border border-slate-300">
+                    <button
+                      type="button"
+                      onClick={() => setThreePtOriginMode('from_p3')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        threePtOriginMode === 'from_p3'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      P3から延長
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setThreePtOriginMode('from_p1')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        threePtOriginMode === 'from_p1'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      P1から距離
+                    </button>
+                  </div>
+                  <div className="flex gap-1 bg-slate-200 p-0.5 rounded-lg border border-slate-300">
+                    <button
+                      type="button"
+                      onClick={() => setThreePtHeightMode('3d_line')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        threePtHeightMode === '3d_line'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      3D直線
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setThreePtHeightMode('p3_z')}
+                      className={`flex-1 ${
+                        isMapCollapsedInPlot ? 'py-1' : 'py-1.5'
+                      } rounded text-[10px] font-bold whitespace-nowrap ${
+                        threePtHeightMode === 'p3_z'
+                          ? 'bg-[#FACC15] text-slate-950 font-extrabold'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      2D(P3標高)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label className="block text-[9.5px] text-slate-600 font-bold mb-0.5 leading-none">
+                      近似直線方向距離 (m)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={threePtDistStr}
+                      onChange={(e) => setThreePtDistStr(e.target.value)}
+                      className={`w-full ${
+                        isMapCollapsedInPlot ? 'h-8 text-[11.5px]' : 'h-9'
+                      } px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right tabular-nums`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[9.5px] text-slate-600 font-bold mb-0.5 leading-none">
+                      横オフセット (+右/-左 m)
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={threePtSideStr}
+                      onChange={(e) => setThreePtSideStr(e.target.value)}
+                      className={`w-full ${
+                        isMapCollapsedInPlot ? 'h-8 text-[11.5px]' : 'h-9'
+                      } px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right tabular-nums`}
+                    />
+                  </div>
+                </div>
+
+                <ThreePtOffsetDiagram
+                  p1={threePtA}
+                  p2={threePtB}
+                  p3={threePtC}
+                  originMode={threePtOriginMode}
+                  heightMode={threePtHeightMode}
+                  distVal={threePtLongDist}
+                  sideVal={threePtLatDist}
+                  result={threePtResult}
+                  compact={isMapCollapsedInPlot}
+                />
+
+                <div className="rounded-lg bg-white border border-emerald-300 px-2 py-1 flex items-center justify-between gap-2">
+                  <div className="min-w-0 font-mono text-[10px] text-slate-700 leading-tight tabular-nums">
+                    <div>
+                      精度:{' '}
+                      {threePtResult ? (
+                        <strong
+                          className={
+                            threePtResult.maxResidualMm <= 5
+                              ? 'text-emerald-700'
+                              : threePtResult.maxResidualMm <= 15
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                          }
+                        >
+                          最大{threePtResult.maxResidualMm.toFixed(1)}mm / RMSE{threePtResult.rmseResidualMm.toFixed(1)}mm
+                        </strong>
+                      ) : (
+                        <strong className="text-slate-500">---</strong>
+                      )}
+                    </div>
+                    <div className="truncate text-[#0F766E] font-bold">
+                      {threePtResult
+                        ? `X ${fmtCoord(threePtResult.x)} Y ${fmtCoord(threePtResult.y)}${
+                            showElevation ? ` Z ${fmtHeight(threePtResult.z)}` : ''
+                          }`
+                        : threePtA && threePtB && threePtC
+                        ? '3点の直線距離が近すぎます (5mm以上)'
+                        : '1点目 → 2点目 → 3点目 → 記録'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!threePtResult || telemetry.isMeasuring}
+                    onClick={handleThreePtRecordDirect}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-40 border border-[#CA8A04] text-slate-950 font-extrabold text-[11px] shrink-0 whitespace-nowrap"
+                  >
+                    記録
+                  </button>
+                </div>
+              </div>
+            ) : specialTab === 'pole' ? (
+              <div className={isMapCollapsedInPlot ? 'space-y-1.5' : 'space-y-2'}>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <div>
+                    <label className="block text-[9.5px] text-slate-600 font-bold mb-0.5 leading-none">
+                      縦方向 上(+) / 下(-) m
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={poleVertOffsetStr}
+                      onChange={(e) => setPoleVertOffsetStr(e.target.value)}
+                      className={`w-full ${
+                        isMapCollapsedInPlot ? 'h-8 text-[11.5px]' : 'h-9'
+                      } px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right tabular-nums`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[9.5px] text-slate-600 font-bold mb-0.5 leading-none">
+                      横方向 右(+) / 左(-) m
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      value={poleHorizOffsetStr}
+                      onChange={(e) => setPoleHorizOffsetStr(e.target.value)}
+                      className={`w-full ${
+                        isMapCollapsedInPlot ? 'h-8 text-[11.5px]' : 'h-9'
+                      } px-2 rounded bg-white border border-slate-300 font-mono font-bold text-slate-900 text-right tabular-nums`}
+                    />
+                  </div>
+                </div>
+                <PoleOffsetDiagram
+                  vertVal={poleVertOffset}
+                  horizVal={poleHorizOffset}
+                  compact={isMapCollapsedInPlot}
+                />
+                <div className="rounded-lg bg-white border border-amber-300 px-2 py-1 flex items-center justify-between gap-2">
+                  <div className="min-w-0 font-mono text-[10px] text-slate-700 truncate tabular-nums">
+                    補正: <strong className="text-[#92400E]">縦{poleVertOffset >= 0 ? '+' : ''}{fmtDist(poleVertOffset)} / 横{poleHorizOffset >= 0 ? '+' : ''}{fmtDist(poleHorizOffset)}m</strong>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={telemetry.isMeasuring}
+                    onClick={() => void handleMeasureClick()}
+                    className="min-h-[32px] px-2.5 rounded-lg bg-[#FACC15] hover:bg-[#EAB308] disabled:opacity-40 border border-[#CA8A04] text-slate-950 font-extrabold text-[11px] shrink-0 whitespace-nowrap"
+                  >
+                    観測・記録
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className={isMapCollapsedInPlot ? 'space-y-1.5' : 'space-y-2'}>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleCaptureSplitDirection}
+                    className={`${
+                      isMapCollapsedInPlot ? 'min-h-[38px]' : 'min-h-[44px]'
+                    } px-2 rounded-lg border font-bold text-left ${
+                      splitDir
+                        ? 'bg-[#FEF9C3] border-[#CA8A04] text-[#92400E]'
                         : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
                     }`}
                   >
-                    <div className="text-[10px] text-slate-500">② 距離取得</div>
-                    <div className="font-mono text-[11px] font-extrabold truncate">
-                      {splitDist ? `SD ${fmtDist(splitDist.sd)} m` : '測距して保持'}
+                    <div className="text-[9.5px] text-slate-500">① 方向角 {splitDir ? '✓' : ''}</div>
+                    <div className="font-mono text-[10.5px] font-extrabold truncate tabular-nums">
+                      {splitDir ? `H ${formatDMS(normalizeRad(splitDir.haRad))}` : '角度を保持'}
                     </div>
                   </button>
-                )}
+                  {telemetry.isMeasuring ? (
+                    <button
+                      type="button"
+                      onClick={() => onCancelMeasure?.()}
+                      className={`${
+                        isMapCollapsedInPlot ? 'min-h-[38px]' : 'min-h-[44px]'
+                      } px-2 rounded-lg border-2 border-red-800 bg-red-600 hover:bg-red-700 text-white font-bold text-left`}
+                    >
+                      <div className="text-[9.5px] text-red-100">② 距離取得</div>
+                      <div className="font-mono text-[10.5px] font-extrabold truncate">
+                        測距を中止する
+                      </div>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={handleCaptureSplitDistance}
+                      className={`${
+                        isMapCollapsedInPlot ? 'min-h-[38px]' : 'min-h-[44px]'
+                      } px-2 rounded-lg border font-bold text-left ${
+                        splitDist
+                          ? 'bg-emerald-50 border-emerald-500 text-emerald-800'
+                          : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-100'
+                      }`}
+                    >
+                      <div className="text-[9.5px] text-slate-500">② 距離 {splitDist ? '✓' : ''}</div>
+                      <div className="font-mono text-[10.5px] font-extrabold truncate tabular-nums">
+                        {splitDist ? `SD ${fmtDist(splitDist.sd)} m` : '測距して保持'}
+                      </div>
+                    </button>
+                  )}
+                </div>
+                <SplitObsDiagram
+                  hasDir={Boolean(splitDir)}
+                  hasDist={Boolean(splitDist)}
+                  sd={splitDist?.sd}
+                  compact={isMapCollapsedInPlot}
+                />
+                <div className="text-[10px] text-slate-600 flex items-center justify-between gap-2 font-mono tabular-nums">
+                  <span className="truncate">
+                    合成予定: X {fmtCoord(previewCoord.x)} · Y {fmtCoord(previewCoord.y)}
+                  </span>
+                  <span className="font-sans font-bold text-[#92400E] whitespace-nowrap shrink-0">
+                    {!splitDir ? '次: 方向角' : !splitDist ? '次: 距離' : '次: 記録'}
+                  </span>
+                </div>
               </div>
-              <div className="text-[10.5px] text-slate-600 flex items-center justify-between font-mono">
-                <span>
-                  合成予定: X {fmtCoord(previewCoord.x)} · Y {fmtCoord(previewCoord.y)}
-                </span>
-                <span className="font-sans font-bold text-[#92400E]">
-                  保持後「観測」で記録
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+            )}
+          </div>
+        );
+      })()}
 
       {/* Most Recent Observation Indicator & Floating Toast inside body wrapper */}
       {latestUndo &&
@@ -3241,25 +4153,77 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
             <button
               type="button"
               onClick={handleMeasureClick}
-              className="min-h-[54px] px-2 rounded-2xl bg-[#FACC15] hover:bg-[#EAB308] active:bg-[#CA8A04] border-2 border-[#CA8A04] text-slate-950 font-extrabold text-[15px] flex items-center justify-center gap-1.5 shadow-md"
+              className={`min-h-[54px] px-2 rounded-2xl border-2 text-slate-950 font-extrabold text-[15px] flex items-center justify-center gap-1.5 shadow-md transition-colors ${
+                !hideSpecialObservation &&
+                ((specialTab === 'two_pt_offset' && twoPtResult !== null) ||
+                  (specialTab === 'three_pt_offset' && threePtResult !== null) ||
+                  (specialTab === 'split' && splitDir && splitDist))
+                  ? 'bg-emerald-400 hover:bg-emerald-500 active:bg-emerald-600 border-emerald-700'
+                  : 'bg-[#FACC15] hover:bg-[#EAB308] active:bg-[#CA8A04] border-[#CA8A04]'
+              }`}
             >
-              <IconMeasureCrosshair className="w-7 h-7 shrink-0" />
-              <span className="text-[17px]">
-                {!hideSpecialObservation && showSpecialDrawer && specialTab === 'measure_only'
-                  ? '測定(記録無)'
-                  : !hideSpecialObservation &&
-                    specialTab === 'two_pt_offset' &&
-                    (showSpecialDrawer || twoPtA || twoPtB)
-                  ? '2点記録'
-                  : '観 測'}
-              </span>
+              <IconMeasureCrosshair className="w-6 h-6 sm:w-7 sm:h-7 shrink-0" />
+              {(() => {
+                let label = '観 測';
+                if (!hideSpecialObservation && showSpecialDrawer && specialTab === 'measure_only') {
+                  label = '測定(記録無)';
+                } else if (
+                  !hideSpecialObservation &&
+                  specialTab === 'two_pt_offset' &&
+                  (showSpecialDrawer || twoPtA || twoPtB)
+                ) {
+                  label = !twoPtA ? '1点目' : !twoPtB ? '2点目' : '記 録';
+                } else if (
+                  !hideSpecialObservation &&
+                  specialTab === 'three_pt_offset' &&
+                  (showSpecialDrawer || threePtA || threePtB || threePtC)
+                ) {
+                  label = !threePtA ? '1点目' : !threePtB ? '2点目' : !threePtC ? '3点目' : '記 録';
+                } else if (
+                  !hideSpecialObservation &&
+                  specialTab === 'split' &&
+                  (showSpecialDrawer || splitDir !== null || splitDist !== null)
+                ) {
+                  label = !splitDir ? '方向角' : !splitDist ? '距 離' : '記 録';
+                } else if (!hideSpecialObservation && specialTab === 'offset' && hasActiveOffset) {
+                  label = 'オフセット観測';
+                } else if (
+                  !hideSpecialObservation &&
+                  specialTab === 'pole' &&
+                  (poleVertOffset !== 0 || poleHorizOffset !== 0)
+                ) {
+                  label = 'ポール観測';
+                }
+                const isLong = label.replace(/\s+/g, '').length >= 5;
+                return (
+                  <span
+                    className={`${
+                      isLong ? 'text-[14px] sm:text-[16px]' : 'text-[17px]'
+                    } whitespace-nowrap`}
+                  >
+                    {label}
+                  </span>
+                );
+              })()}
             </button>
           )}
 
           {!hideSpecialObservation && (
             <button
               type="button"
-              onClick={() => setShowSpecialDrawer((v) => !v)}
+              onClick={() =>
+                setShowSpecialDrawer((v) => {
+                  const next = !v;
+                  if (next) {
+                    setSpecialMapCollapsed(true);
+                    setSpecialDrawerSize('normal');
+                    setShowSpecialModeList(false);
+                  } else {
+                    setShowSpecialModeList(false);
+                  }
+                  return next;
+                })
+              }
               className={`min-h-[54px] px-2 rounded-2xl font-extrabold text-xs sm:text-sm flex items-center justify-center gap-1.5 border-2 transition-colors ${
                 hasAnySpecialActive || showSpecialDrawer
                   ? 'bg-[#FACC15] border-[#CA8A04] text-slate-950 shadow-sm'
@@ -3612,6 +4576,20 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
                   </span>
                 </div>
               </div>
+
+              {obsResultModal.measureParams?.offsetDetail && (
+                <div className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold border bg-amber-50 border-amber-300 text-[#92400E]">
+                  {obsResultModal.measureParams.offsetDetail.method === 'two_pt_offset'
+                    ? '2点オフセット算出結果を記録します'
+                    : obsResultModal.measureParams.offsetDetail.method === 'three_pt_offset'
+                    ? `3点オフセット算出結果 (最大残差 ${obsResultModal.measureParams.offsetDetail.maxResidualMm?.toFixed(1) ?? '-'}mm)`
+                    : obsResultModal.measureParams.offsetDetail.method === 'offset'
+                    ? `オフセット補正: ${obsResultModal.measureParams.offsetDetail.dirLabel ?? ''} ${fmtDist(obsResultModal.measureParams.offsetDetail.distM ?? 0)}m`
+                    : obsResultModal.measureParams.offsetDetail.method === 'pole'
+                    ? `ポール補正: 縦${(obsResultModal.measureParams.offsetDetail.vertM ?? 0) >= 0 ? '+' : ''}${fmtDist(obsResultModal.measureParams.offsetDetail.vertM ?? 0)} / 横${(obsResultModal.measureParams.offsetDetail.horizM ?? 0) >= 0 ? '+' : ''}${fmtDist(obsResultModal.measureParams.offsetDetail.horizM ?? 0)}m`
+                    : '距離方向個別で合成記録します'}
+                </div>
+              )}
 
               {obsResultModal.twoFaceCheck && (
                 <div
@@ -4015,16 +4993,21 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
           observations,
           points,
         });
+        const specialObsModal = observations.filter((o) => Boolean(o.offsetDetail));
         const validModalKey =
-          modalStationKey !== 'all' && stGroups.some((g) => g.key === modalStationKey)
+          modalStationKey === 'special' && specialObsModal.length > 0
+            ? 'special'
+            : modalStationKey !== 'all' &&
+              modalStationKey !== 'special' &&
+              stGroups.some((g) => g.key === modalStationKey)
             ? modalStationKey
             : 'all';
         const visibleGroups =
-          validModalKey === 'all'
+          validModalKey === 'all' || validModalKey === 'special'
             ? stGroups.filter((g) => g.observations.length > 0 || g.isCurrent)
             : stGroups.filter((g) => g.key === validModalKey);
         const selectedCombineKeys =
-          validModalKey !== 'all'
+          validModalKey !== 'all' && validModalKey !== 'special'
             ? [validModalKey]
             : stGroups
                 .filter((g) => !excludedModalStationKeys.includes(g.key))
@@ -4149,10 +5132,57 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
                     <span className="text-[10px] opacity-80">({g.observations.length})</span>
                   </button>
                 ))}
+                {specialObsModal.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setModalStationKey('special')}
+                    className={`min-h-[30px] px-2.5 rounded-lg text-[11px] font-extrabold whitespace-nowrap border shrink-0 ${
+                      validModalKey === 'special'
+                        ? 'bg-amber-500 border-amber-700 text-slate-950'
+                        : 'bg-amber-50 border-amber-300 text-[#92400E]'
+                    }`}
+                  >
+                    特殊観測 ({specialObsModal.length})
+                  </button>
+                )}
               </div>
 
               <div className="flex-1 overflow-y-auto p-3 space-y-3 text-xs">
-                {observations.length === 0 && stGroups.length === 0 ? (
+                {validModalKey === 'special' ? (
+                  specialObsModal.map((o) => (
+                    <div
+                      key={`sp_mod_${o.id}`}
+                      className="rounded-xl border border-amber-300 bg-white p-2.5 shadow-xs space-y-1.5"
+                    >
+                      <div className="font-mono text-[11px] space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-950">
+                          <span className="text-xs font-extrabold">{o.targetName}</span>
+                          {o.offsetDetail && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FEF9C3] border border-[#CA8A04] text-[#92400E] text-[10px] font-sans font-extrabold">
+                              {getOffsetMethodLabel(o.offsetDetail.method)}
+                            </span>
+                          )}
+                          {o.stationName && (
+                            <span className="px-1.5 py-0.2 rounded bg-sky-50 border border-sky-200 text-sky-900 text-[9.5px] font-bold">
+                              器械:{o.stationName}
+                            </span>
+                          )}
+                          <span className="text-slate-400">{o.timestamp}</span>
+                        </div>
+                        <div className="text-[#B45309] font-bold tabular-nums">
+                          記録座標: X {fmtCoord(o.x)} · Y {fmtCoord(o.y)}
+                          {showElevation && <> · Z {fmtHeight(o.z)}</>}
+                        </div>
+                      </div>
+                      {o.offsetDetail && (
+                        <OffsetDetailBody
+                          detail={o.offsetDetail}
+                          showElevation={showElevation}
+                        />
+                      )}
+                    </div>
+                  ))
+                ) : observations.length === 0 && stGroups.length === 0 ? (
                   <div className="py-10 text-center text-slate-500">
                     まだ観測データがありません
                   </div>
@@ -4251,6 +5281,15 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
                                     {fmtCoord(o.y)}
                                     {showElevation && <> · Z {fmtHeight(o.z)}</>}
                                   </div>
+                                  {o.offsetDetail && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setModalStationKey('special')}
+                                      className="mt-1 min-h-[26px] px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-300 text-[10px] font-sans font-extrabold text-[#92400E] inline-flex items-center gap-1 whitespace-nowrap"
+                                    >
+                                      <span>特殊観測 · {getOffsetMethodLabel(o.offsetDetail.method)} (元座標)</span>
+                                    </button>
+                                  )}
                                 </div>
                                 <div className="flex items-center gap-1 shrink-0">
                                   {(onDeleteObservation || matchedPt) && (

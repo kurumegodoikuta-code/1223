@@ -42,6 +42,7 @@ import {
   IconSingleObsIllust,
   IconStationSetupIllust,
 } from './SokurimoIcons';
+import {getOffsetMethodLabel, OffsetDetailBody} from './OffsetDetailViewer';
 
 function splitPointName(name: string): {prefix: string; numStr: string} {
   const m = name.match(/^(.*?)(\d+)$/);
@@ -244,6 +245,10 @@ export const ElectronicFieldbookPanel: React.FC<ElectronicFieldbookPanelProps> =
     () => observations.filter((o) => o.source !== 'cross_section'),
     [observations]
   );
+  const specialObservations = useMemo(
+    () => regularObservations.filter((o) => Boolean(o.offsetDetail)),
+    [regularObservations]
+  );
   const stationGroups = useMemo(
     () =>
       buildStationGroups({
@@ -261,9 +266,12 @@ export const ElectronicFieldbookPanel: React.FC<ElectronicFieldbookPanelProps> =
       ),
     [stationGroups, obsMode]
   );
-  const activeStationFilterKey = obsStationGroups.some((g) => g.key === stationFilterKey)
-    ? stationFilterKey
-    : 'all';
+  const activeStationFilterKey =
+    stationFilterKey === 'special' && obsMode === 'single' && specialObservations.length > 0
+      ? 'special'
+      : obsStationGroups.some((g) => g.key === stationFilterKey)
+      ? stationFilterKey
+      : 'all';
   const prevDraftKeyRef = useRef(draftStorageKey);
   useEffect(() => {
     if (prevDraftKeyRef.current !== draftStorageKey) {
@@ -1215,11 +1223,58 @@ export const ElectronicFieldbookPanel: React.FC<ElectronicFieldbookPanelProps> =
                   </button>
                 );
               })}
+              {obsMode === 'single' && specialObservations.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setStationFilterKey('special')}
+                  className={`min-h-[28px] px-2.5 rounded-md text-[10.5px] font-extrabold whitespace-nowrap border shrink-0 ${
+                    activeStationFilterKey === 'special'
+                      ? 'bg-amber-500 border-amber-700 text-slate-950'
+                      : 'bg-amber-50 border-amber-300 text-[#92400E]'
+                  }`}
+                >
+                  特殊観測 ({specialObservations.length})
+                </button>
+              )}
             </div>
           )}
 
           {obsMode === 'single' ? (
-            (() => {
+            activeStationFilterKey === 'special' ? (
+              <div className="space-y-2">
+                {specialObservations.map((o) => (
+                  <div
+                    key={`sp_fb_${o.id}`}
+                    className="rounded-xl bg-white border border-amber-300 p-2.5 shadow-2xs space-y-1.5"
+                  >
+                    <div className="font-mono space-y-0.5">
+                      <div className="flex flex-wrap items-center justify-between gap-1 font-bold text-slate-950">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{o.targetName}</span>
+                          {o.offsetDetail && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FEF9C3] border border-[#CA8A04] text-[#92400E] text-[9.5px] font-sans font-extrabold">
+                              {getOffsetMethodLabel(o.offsetDetail.method)}
+                            </span>
+                          )}
+                          {o.stationName && (
+                            <span className="px-1.5 py-0.2 rounded bg-sky-50 border border-sky-200 text-sky-900 text-[9.5px] font-bold">
+                              @{o.stationName}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[10px] text-slate-400 font-normal">
+                          {o.timestamp}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-[#B45309] font-bold tabular-nums">
+                        記録座標: X {fmtCoord(o.x)} · Y {fmtCoord(o.y)} · Z {fmtHeight(o.z)}
+                      </div>
+                    </div>
+                    {o.offsetDetail && <OffsetDetailBody detail={o.offsetDetail} />}
+                  </div>
+                ))}
+              </div>
+            ) : (() => {
               const groupsToShow =
                 activeStationFilterKey === 'all'
                   ? obsStationGroups
@@ -1310,6 +1365,15 @@ export const ElectronicFieldbookPanel: React.FC<ElectronicFieldbookPanelProps> =
                                       HD {fmtDist(o.hd)}m · X {fmtCoord(o.x)} · Y {fmtCoord(o.y)} · Z{' '}
                                       {fmtHeight(o.z)}
                                     </div>
+                                    {o.offsetDetail && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setStationFilterKey('special')}
+                                        className="mt-1 min-h-[26px] px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-300 text-[10px] font-sans font-extrabold text-[#92400E] inline-flex items-center gap-1 whitespace-nowrap"
+                                      >
+                                        <span>特殊観測 · {getOffsetMethodLabel(o.offsetDetail.method)} (元座標)</span>
+                                      </button>
+                                    )}
                                   </div>
                                 ))}
                               </div>

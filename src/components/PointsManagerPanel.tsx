@@ -55,6 +55,7 @@ import {StationRetroactiveEditModal} from './StationRetroactiveEditModal';
 import {matchPointPrefixStrict} from '../utils/pointVisibility';
 import {fmtArea, fmtCoord, fmtDist, fmtHeight} from '../utils/rounding';
 import {ImportBatchesCard} from './ImportBatchesCard';
+import {getOffsetMethodLabel, OffsetDetailBody} from './OffsetDetailViewer';
 
 interface PointsManagerPanelProps {
   job: SurveyJob;
@@ -145,7 +146,7 @@ interface PointsManagerPanelProps {
   >;
 }
 
-type DataCategory = 'points' | 'lines' | 'obs' | 'cross' | 'insp' | 'cad' | 'photos';
+type DataCategory = 'points' | 'lines' | 'obs' | 'special' | 'cross' | 'insp' | 'cad' | 'photos';
 type SortMode = 'order' | 'name' | 'z_asc' | 'type';
 
 export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
@@ -584,6 +585,11 @@ export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
   const effectiveVisibilityFilter: 'visible' | 'hidden' | 'all' =
     hiddenCount === 0 ? 'all' : visibilityFilter;
 
+  const specialObservations = useMemo(
+    () => job.observations.filter((o) => Boolean(o.offsetDetail)),
+    [job.observations]
+  );
+
   const visibleCategoryTabs = useMemo(() => {
     const linesCount = job.lines.length + (job.alignmentRoute ? 1 : 0);
     const obsTotalCount = regularObservations.length + rounds.length + resectionObs.length;
@@ -609,6 +615,9 @@ export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
     ];
     if (linesCount > 0) tabs.push({id: 'lines', label: `路線・画地 (${linesCount})`});
     if (obsTotalCount > 0) tabs.push({id: 'obs', label: `観測野帳 (${obsTotalCount})`});
+    if (specialObservations.length > 0) {
+      tabs.push({id: 'special', label: `特殊観測 (${specialObservations.length})`});
+    }
     if (hasCross) tabs.push({id: 'cross', label: `縦横断 (${crossBadge})`});
     if (inspTotalCount > 0) tabs.push({id: 'insp', label: `検測・辺長 (${inspTotalCount})`});
     if (cadTotalCount > 0) tabs.push({id: 'cad', label: `図面・構造物 (${cadTotalCount})`});
@@ -621,6 +630,7 @@ export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
     job.lines.length,
     job.alignmentRoute,
     regularObservations.length,
+    specialObservations.length,
     rounds.length,
     resectionObs.length,
     crossSections.length,
@@ -2457,6 +2467,18 @@ export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
                             HD {fmtDist(o.hd)}m · X {fmtCoord(o.x)} · Y{' '}
                             {fmtCoord(o.y)}
                           </div>
+                          {o.offsetDetail && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setCategory('special');
+                              }}
+                              className="mt-1 min-h-[26px] px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-300 text-[10px] font-sans font-extrabold text-[#92400E] inline-flex items-center gap-1 whitespace-nowrap"
+                            >
+                              <span>特殊観測 · {getOffsetMethodLabel(o.offsetDetail.method)} (元座標)</span>
+                            </button>
+                          )}
                         </div>
                         <div className="flex items-center gap-1 shrink-0">
                           {onUpdateObservation && (
@@ -2712,6 +2734,85 @@ export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
             )}
 
             {/* ---------- 縦横断タブ ---------- */}
+            {/* ---------- 特殊観測タブ (オフセット元座標) ---------- */}
+            {effectiveCategory === 'special' && (
+              <div className="space-y-2">
+                <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300 flex items-center justify-between gap-2 text-[11px]">
+                  <span className="font-extrabold text-[#92400E]">
+                    特殊観測・オフセット元座標 ({specialObservations.length}件)
+                  </span>
+                  <span className="text-[10px] text-slate-600 font-bold">
+                    元点座標を別一覧で表示
+                  </span>
+                </div>
+                {specialObservations.length === 0 ? (
+                  <div className="bg-white rounded-lg border border-slate-200 px-3 py-6 text-center text-slate-500">
+                    特殊観測データはありません
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {specialObservations.map((o) => (
+                      <div
+                        key={`sp_${o.id}`}
+                        className="bg-white rounded-lg border border-amber-300 p-2.5 shadow-2xs space-y-1.5"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-0.5 font-mono text-[11px]">
+                            <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-950">
+                              <span className="text-xs font-extrabold">{o.targetName}</span>
+                              {o.offsetDetail && (
+                                <span className="px-1.5 py-0.5 rounded bg-[#FEF9C3] border border-[#CA8A04] text-[#92400E] text-[10px] font-sans font-extrabold">
+                                  {getOffsetMethodLabel(o.offsetDetail.method)}
+                                </span>
+                              )}
+                              {o.code && (
+                                <span className="font-sans text-[10.5px] font-semibold text-slate-600">
+                                  {o.code}
+                                </span>
+                              )}
+                              {o.stationName && (
+                                <span className="px-1.5 py-0.2 rounded bg-sky-50 border border-sky-200 text-sky-900 text-[9.5px] font-bold">
+                                  器械:{o.stationName}
+                                </span>
+                              )}
+                              <span className="text-[10px] text-slate-400">{o.timestamp}</span>
+                            </div>
+                            <div className="text-[#B45309] font-bold tabular-nums">
+                              記録座標: X {fmtCoord(o.x)} · Y {fmtCoord(o.y)} · Z {fmtHeight(o.z)}
+                            </div>
+                            <div className="text-slate-500 text-[10px] tabular-nums">
+                              HD {fmtDist(o.hd)}m · SD {fmtDist(o.sd)}m · HA {formatDMS(o.haRad)} · VA{' '}
+                              {formatDMS(o.vaRad)}
+                            </div>
+                          </div>
+                          {onDeleteObservation && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPendingConfirm({
+                                  title: `特殊観測「${o.targetName}」を削除しますか？`,
+                                  description: 'この観測レコードが観測簿から削除されます。',
+                                  onConfirm: () => {
+                                    onDeleteObservation(o.id);
+                                    setPendingConfirm(null);
+                                  },
+                                })
+                              }
+                              aria-label="観測データを削除"
+                              className="min-h-[28px] min-w-[28px] rounded bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-400 hover:text-red-600 shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        {o.offsetDetail && <OffsetDetailBody detail={o.offsetDetail} />}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {effectiveCategory === 'cross' && (
               <div className="space-y-2">
                 {visibleCrossSubModes.length > 1 && (
@@ -2933,6 +3034,18 @@ export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
                                     HD {fmtDist(o.hd)}m · X {fmtCoord(o.x)} · Y {fmtCoord(o.y)} · Z{' '}
                                     {fmtHeight(o.z)}
                                   </div>
+                                  {o.offsetDetail && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setCategory('special');
+                                      }}
+                                      className="mt-1 min-h-[26px] px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-300 text-[10px] font-sans font-extrabold text-[#92400E] inline-flex items-center gap-1 whitespace-nowrap"
+                                    >
+                                      <span>特殊観測 · {getOffsetMethodLabel(o.offsetDetail.method)} (元座標)</span>
+                                    </button>
+                                  )}
                                 </div>
                                 <div className="flex items-center gap-1 shrink-0">
                                   {onUpdateObservation && (
@@ -3309,6 +3422,16 @@ export const PointsManagerPanel: React.FC<PointsManagerPanelProps> = ({
                         </div>
                       )}
                     </div>
+                    {(() => {
+                      const matchedOffsetObs = job.observations.find(
+                        (o) =>
+                          (o.pointId === detailPoint.id || o.targetName === detailPoint.name) &&
+                          o.offsetDetail
+                      );
+                      return matchedOffsetObs?.offsetDetail ? (
+                        <OffsetDetailBody detail={matchedOffsetObs.offsetDetail} />
+                      ) : null;
+                    })()}
                   </>
                 );
               })()}

@@ -441,6 +441,34 @@ export interface InspectionRecord {
   timestamp: string;
 }
 
+export interface OffsetSourcePoint {
+  label: string;
+  x: number;
+  y: number;
+  z: number;
+  sd?: number;
+  haRad?: number;
+  vaRad?: number;
+  residualMm?: number;
+}
+
+export interface OffsetDetail {
+  method: 'offset' | 'two_pt_offset' | 'three_pt_offset' | 'split' | 'pole';
+  originMode?: 'from_p1' | 'from_p2' | 'from_p3';
+  heightMode?: '3d_line' | 'p2_z' | 'p3_z';
+  distM?: number;
+  sideM?: number;
+  dirLabel?: string;
+  vertM?: number;
+  horizM?: number;
+  spanHdM?: number;
+  spanSdM?: number;
+  slopeDeg?: number;
+  maxResidualMm?: number;
+  rmseResidualMm?: number;
+  sources: OffsetSourcePoint[];
+}
+
 export interface RawObservation {
   id: string;
   targetName: string;
@@ -463,6 +491,7 @@ export interface RawObservation {
   offsetOut?: number;
   offsetRight?: number;
   offsetZ?: number;
+  offsetDetail?: OffsetDetail;
   pattern?: string;
   pointId?: string;
   twoFaceCheck?: {

@@ -1054,6 +1054,17 @@ export const IconTwoPtOffset: React.FC<IconProps> = ({className = 'w-5 h-5'}) =>
   </svg>
 );
 
+export const IconThreePtOffset: React.FC<IconProps> = ({className = 'w-5 h-5'}) => (
+  <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+    <circle cx="12" cy="12" r="10.5" fill="#ECFDF5" />
+    <path d="M4.5 17.5L19.5 6.5" stroke="#0F766E" strokeWidth="1.8" strokeDasharray="2 1.8" strokeLinecap="round" />
+    <circle cx="5.5" cy="16.5" r="2" fill="#0284C7" stroke="#1E293B" strokeWidth="1.1" />
+    <circle cx="10.5" cy="13.5" r="2" fill="#14B8A6" stroke="#1E293B" strokeWidth="1.1" />
+    <circle cx="14.5" cy="9.8" r="2" fill="#16A34A" stroke="#1E293B" strokeWidth="1.1" />
+    <circle cx="19" cy="6.8" r="2.1" fill="#EF4444" stroke="#1E293B" strokeWidth="1.1" />
+  </svg>
+);
+
 export const IconSplitObs: React.FC<IconProps> = ({className = 'w-5 h-5'}) => (
   <svg viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
     <circle cx="12" cy="12" r="10.5" fill="#ECFDF5" />
